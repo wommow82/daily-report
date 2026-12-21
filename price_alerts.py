@@ -453,9 +453,12 @@ def build_email(alerts, warns, today, market=None):
     )
     market_html = ""
     if market:
-        items = "".join(f"<li><b>{esc(k)}</b>: {esc(v)}</li>" for k, v in market)
+        items = "".join(
+            f"<li><b>{esc(k)}</b>: <span style='color:{c};font-weight:bold'>{esc(v)}</span></li>"
+            for k, v, c in market)
         market_html = (
             "<p style='margin-bottom:4px'><b>시장 배경</b> (참고용, 종합 신호 점수에는 반영하지 않음)</p>"
+            "<p style='margin:0 0 4px 0;color:#757575;font-size:12px'>색 기준(이 스크립트의 임의 기준): 지수는 이동평균 위 초록·아래 주황(차이 1% 미만 회색), VIX는 20 미만 초록·30 이상 주황, CAPE는 자료 평균 이하 초록·평균의 1.5배 이상 주황. 회색은 중립이거나 비교 기준이 없는 항목입니다.</p>"
             f"<ul style='margin-top:0'>{items}</ul>"
         )
     warn_html = ""
@@ -544,6 +547,18 @@ def parse_cape_csv(text):
     return vals[-1][1], vals[-1][0], avg
 
 
+VIX_CALM = 20.0         # 이 값 미만이면 안정(초록), 이상 VIX_FEAR 미만이면 보통(회색) - 이 스크립트의 임의 기준
+VIX_FEAR = 30.0         # 이 값 이상이면 불안(주황)
+CAPE_HIGH_X = 1.5       # CAPE가 자료 평균의 이 배수 이상이면 높음(주황), 평균 이하면 낮음(초록)
+
+
+def _pos_color(pct):
+    """이동평균 대비 위치 색: 위 초록, 아래 주황, 1% 미만 차이는 회색."""
+    if pct is None or abs(pct) < SMA50_FLAT_PCT:
+        return COLOR_NEUTRAL
+    return COLOR_GOOD if pct > 0 else COLOR_BAD
+
+
 def _fetch_text(url, timeout=20):
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -568,19 +583,28 @@ def market_context(fetch_fn=None, text_fn=None, info_fn=None):
                 parts.append(f"50일선 대비 {p50:+.1f}%")
             if p200 is not None:
                 parts.append(f"200일선 대비 {p200:+.1f}%")
-            out.append((name, ", ".join(parts)))
+            ref = p200 if p200 is not None else p50      # 큰 추세(200일선)를 우선 색 기준으로
+            tag = {COLOR_GOOD: "추세 위", COLOR_BAD: "추세 아래", COLOR_NEUTRAL: "추세 근처"}[_pos_color(ref)]
+            out.append((name, f"{tag} - " + ", ".join(parts), _pos_color(ref)))
         except Exception as e:
             print(f"ℹ️ 시장 배경 {name} 생략: {type(e).__name__} {str(e)[:100]}")
 
     try:
         closes = fetch_fn("^VIX")[0]
-        out.append(("VIX", f"{closes[-1]:.1f} (장기 평균은 대략 20 안팎으로 알려져 있음)"))
+        v = closes[-1]
+        if v < VIX_CALM:
+            tag, col = "안정", COLOR_GOOD
+        elif v < VIX_FEAR:
+            tag, col = "보통", COLOR_NEUTRAL
+        else:
+            tag, col = "불안", COLOR_BAD
+        out.append(("VIX", f"{tag} - {v:.1f} (장기 평균은 대략 20 안팎으로 알려져 있음)", col))
     except Exception as e:
         print(f"ℹ️ 시장 배경 VIX 생략: {type(e).__name__} {str(e)[:100]}")
 
     try:
         closes = fetch_fn("^TNX")[0]
-        out.append(("미 10년 금리", f"{closes[-1]:.2f}%"))
+        out.append(("미 10년 금리", f"{closes[-1]:.2f}% (좋고 나쁨이 한쪽으로 정해지지 않아 색을 칠하지 않음)", COLOR_NEUTRAL))
     except Exception as e:
         print(f"ℹ️ 시장 배경 10년 금리 생략: {type(e).__name__} {str(e)[:100]}")
 
@@ -589,7 +613,14 @@ def market_context(fetch_fn=None, text_fn=None, info_fn=None):
         if not got:
             raise ValueError("PE10 값을 찾지 못함")
         cur, date, avg = got
-        out.append(("쉴러 CAPE", f"{cur:.1f} ({date} 기준 월별 자료, 이 자료 전체 기간 평균 {avg:.1f})"))
+        x = cur / avg
+        if x >= CAPE_HIGH_X:
+            tag, col = "평균보다 높음", COLOR_BAD
+        elif x <= 1.0:
+            tag, col = "평균 이하", COLOR_GOOD
+        else:
+            tag, col = "평균보다 다소 높음", COLOR_NEUTRAL
+        out.append(("쉴러 CAPE", f"{tag} - {cur:.1f} ({date} 기준 월별 자료, 이 자료 전체 기간 평균 {avg:.1f}의 {x:.2f}배)", col))
     except Exception as e:
         print(f"ℹ️ 시장 배경 CAPE 생략: {type(e).__name__} {str(e)[:100]}")
 
@@ -600,9 +631,9 @@ def market_context(fetch_fn=None, text_fn=None, info_fn=None):
         info = info_fn()
         fpe, tpe = parse_num(info.get("forwardPE")), parse_num(info.get("trailingPE"))
         if fpe:
-            out.append(("SPY 선행 P/E", f"{fpe:.1f} (야후 제공값, 출처마다 계산 방식이 달라 다른 사이트 수치와 직접 비교 불가)"))
+            out.append(("SPY 선행 P/E", f"{fpe:.1f} (야후 제공값, 출처마다 계산 방식이 달라 다른 사이트 수치와 직접 비교 불가. 비교할 과거 기준이 없어 색을 칠하지 않음)", COLOR_NEUTRAL))
         elif tpe:
-            out.append(("SPY 후행 P/E", f"{tpe:.1f} (야후 제공값, 선행 P/E는 제공되지 않음)"))
+            out.append(("SPY 후행 P/E", f"{tpe:.1f} (야후 제공값, 선행 P/E는 제공되지 않음. 비교할 과거 기준이 없어 색을 칠하지 않음)", COLOR_NEUTRAL))
         else:
             print("ℹ️ 시장 배경 SPY P/E 생략: 야후가 값을 주지 않음")
     except Exception as e:
