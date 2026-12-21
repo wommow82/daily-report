@@ -1,0 +1,352 @@
+# -*- coding: utf-8 -*-
+"""
+price_alerts.py  -  Thesis 탭 기준 가격 알림 (AI 호출 없음)
+
+역할
+  - 구글 시트 'Thesis' 탭에서 종목별 알림 기준을 읽는다.
+  - yfinance 일봉으로 고점 대비 하락, 5거래일 급등, 200일선 위치를 계산한다.
+  - 기준에 '새로' 걸린 것만 메일로 보낸다 (같은 단계가 계속되면 다시 보내지 않음).
+  - 마지막 알림 상태는 Thesis 탭의 LastAlert 열에 기록한다.
+
+Thesis 탭 열 (이름은 대소문자·공백·밑줄 무시, 순서 무관)
+  Ticker, Thesis, InvalidatedIf         <- 기존 열 (기존 리포트가 읽음, 건드리지 않음)
+  WarnDrawdownPct, AlertDrawdownPct     <- 고점 대비 하락 '주의'/'점검' 기준 (양수, 예: 15, 25)
+  WarnSurgePct, AlertSurgePct           <- 5거래일 급등 '주의'/'점검' 기준 (양수, 예: 15, 30)
+  Sma200Alert                           <- Y 이면 200일선 점검 (근접=주의, 종가 이탈=점검)
+  LastAlert                             <- 이 스크립트가 기록 (사람이 고치지 않음)
+  빈 칸인 기준은 쓰지 않는다.
+
+환경변수
+  GSHEET_ID, GOOGLE_APPLICATION_CREDENTIALS            (시트)
+  EMAIL_SENDER, EMAIL_PASSWORD, EMAIL_RECEIVER,
+  SMTP_HOST(기본 smtp.gmail.com), SMTP_PORT(기본 587)  (메일)
+  DRY_RUN=1        메일·시트 기록 없이 결과만 출력
+  BASELINE_ONLY=1  메일은 보내지 않고 현재 단계만 LastAlert 에 기록 (처음 한 번 실행용)
+  FORCE_RUN=1      주말에도 실행
+
+중요: 이 알림은 '가격이 정해둔 기준에 걸렸다'는 사실만 알린다. 매수·매도 신호가 아니다.
+"""
+import html as _html
+import os
+import re
+import smtplib
+import sys
+from datetime import datetime, timedelta
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+SHEET_NAME = os.environ.get("THESIS_SHEET", "Thesis")
+BARS_52W = 252          # 52주 고점 계산에 쓰는 거래일 수 (기존 리포트의 기술지표와 같음)
+SURGE_DAYS = 5          # 급등 판단 기간(거래일)
+SMA_NEAR_PCT = 3.0      # 200일선 위로 이 % 이내면 '주의'
+STALE_DAYS = 4          # 마지막 일봉이 이보다 오래되면 시세 갱신 지연으로 보고 건너뜀
+
+KINDS = ("dd", "su", "sma")
+KIND_LABEL = {"dd": "고점 대비 하락", "su": f"{SURGE_DAYS}거래일 급등", "sma": "200일선"}
+LEVEL_LABEL = {1: "주의", 2: "점검"}
+
+
+# ---------------------------------------------------------------- 작은 유틸
+def _norm_header(h):
+    return re.sub(r"[\s_]+", "", str(h)).lower()
+
+
+def parse_num(v):
+    """'15', '15%', ' 25 ' -> float. 비었거나 숫자가 아니면 None."""
+    s = str(v).strip().replace("%", "").replace(",", "")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_flag(v):
+    return str(v).strip().lower() in ("y", "yes", "true", "1", "o", "ㅇ")
+
+
+# ---------------------------------------------------------------- 계산
+def compute_signals(closes):
+    """종가 리스트(오래된 것 -> 최근)로 지표 계산. 데이터가 너무 적으면 None."""
+    c = []
+    for x in closes:
+        try:
+            f = float(x)
+        except (TypeError, ValueError):
+            continue
+        if f > 0:
+            c.append(f)
+    if len(c) < SURGE_DAYS + 2:
+        return None
+    last = c[-1]
+    hi = max(c[-BARS_52W:])
+    sig = {
+        "last": last,
+        "hi52": hi,
+        "from_hi": (last / hi - 1.0) * 100.0,           # 음수 = 고점보다 낮음
+        "surge": (last / c[-1 - SURGE_DAYS] - 1.0) * 100.0,
+        "sma200": None,
+        "vs_sma200": None,
+        "bars": len(c),
+    }
+    if len(c) >= 200:
+        sma = sum(c[-200:]) / 200.0
+        sig["sma200"] = sma
+        sig["vs_sma200"] = (last / sma - 1.0) * 100.0
+    return sig
+
+
+def _level(value, warn, alert):
+    """value가 warn/alert 이상이면 1/2. 기준이 None이면 그 단계는 쓰지 않는다."""
+    if alert is not None and value >= alert:
+        return 2
+    if warn is not None and value >= warn:
+        return 1
+    return 0
+
+
+def evaluate(rule, sig):
+    """종목 한 줄의 기준과 지표로 단계(0 없음 / 1 주의 / 2 점검)를 계산한다."""
+    lv = {"dd": 0, "su": 0, "sma": 0}
+    lv["dd"] = _level(-sig["from_hi"], rule.get("warn_dd"), rule.get("alert_dd"))
+    lv["su"] = _level(sig["surge"], rule.get("warn_su"), rule.get("alert_su"))
+    if rule.get("sma_on") and sig.get("sma200") is not None:
+        if sig["last"] < sig["sma200"]:
+            lv["sma"] = 2
+        elif sig["vs_sma200"] <= SMA_NEAR_PCT:
+            lv["sma"] = 1
+    return lv
+
+
+# ---------------------------------------------------------------- 상태(LastAlert)
+def parse_state(text):
+    """'dd=2;su=0;sma=1;date=2026-12-21' -> ({'dd':2,'su':0,'sma':1}, '2026-12-21')"""
+    lv = {k: 0 for k in KINDS}
+    date = ""
+    for part in str(text).split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip().lower(), v.strip()
+        if k in lv:
+            try:
+                lv[k] = max(0, min(2, int(v)))
+            except ValueError:
+                pass
+        elif k == "date":
+            date = v
+    return lv, date
+
+
+def format_state(levels, date):
+    return ";".join(f"{k}={levels.get(k, 0)}" for k in KINDS) + f";date={date}"
+
+
+def new_alerts(prev, cur):
+    """이전 단계보다 '올라간' 종류만 알림 대상. 같거나 내려가면 알리지 않고 상태만 갱신한다."""
+    return {k: cur[k] for k in KINDS if cur[k] > prev.get(k, 0)}
+
+
+# ---------------------------------------------------------------- 시트 해석
+def read_rules(values):
+    """get_all_values() 결과 -> (규칙 목록, 열 위치 dict, 경고 목록)"""
+    warns = []
+    if not values:
+        return [], {}, ["Thesis 탭이 비어 있습니다."]
+    header = [_norm_header(h) for h in values[0]]
+    col = {h: i for i, h in enumerate(header) if h}
+    if "ticker" not in col:
+        return [], col, ["Thesis 탭에 Ticker 열이 없습니다."]
+    if "lastalert" not in col:
+        return [], col, ["Thesis 탭에 LastAlert 열이 없어 중복 알림을 막을 수 없습니다. 열을 추가한 뒤 다시 실행하세요."]
+
+    def cell(row, name):
+        i = col.get(name)
+        return row[i] if i is not None and i < len(row) else ""
+
+    rules = []
+    for row_no, row in enumerate(values[1:], start=2):
+        t = str(cell(row, "ticker")).strip().upper()
+        if not t:
+            continue
+        rule = {
+            "ticker": t,
+            "row": row_no,
+            "warn_dd": parse_num(cell(row, "warndrawdownpct")),
+            "alert_dd": parse_num(cell(row, "alertdrawdownpct")),
+            "warn_su": parse_num(cell(row, "warnsurgepct")),
+            "alert_su": parse_num(cell(row, "alertsurgepct")),
+            "sma_on": parse_flag(cell(row, "sma200alert")),
+            "state": cell(row, "lastalert"),
+            "thesis": str(cell(row, "thesis")).strip(),
+            "invalid": str(cell(row, "invalidatedif")).strip(),
+        }
+        if not any([rule["warn_dd"], rule["alert_dd"], rule["warn_su"], rule["alert_su"], rule["sma_on"]]):
+            continue  # 기준이 하나도 없으면 건너뜀
+        rules.append(rule)
+    return rules, col, warns
+
+
+def process(values, fetch_fn, today):
+    """핵심 로직. 시트 값을 받아 (알림 목록, 상태 갱신 목록, 경고 목록)을 돌려준다.
+    fetch_fn(ticker) -> (종가 리스트, 마지막 일봉 날짜)   예외를 던지면 그 종목만 건너뛴다."""
+    rules, col, warns = read_rules(values)
+    alerts, updates = [], []
+    for r in rules:
+        t = r["ticker"]
+        try:
+            closes, last_date = fetch_fn(t)
+        except Exception as e:  # noqa: BLE001  종목 하나의 실패가 전체를 막지 않게
+            warns.append(f"{t}: 시세를 가져오지 못했습니다 ({type(e).__name__}).")
+            continue
+        if last_date is not None and (today - last_date).days > STALE_DAYS:
+            warns.append(f"{t}: 마지막 일봉이 {last_date}라 시세 갱신 지연으로 보고 건너뜁니다.")
+            continue
+        sig = compute_signals(closes)
+        if sig is None:
+            warns.append(f"{t}: 일봉 데이터가 부족해 건너뜁니다.")
+            continue
+        if r["sma_on"] and sig["sma200"] is None:
+            warns.append(f"{t}: 일봉이 200개 미만이라 200일선은 건너뜁니다.")
+        cur = evaluate(r, sig)
+        prev, _ = parse_state(r["state"])
+        fired = new_alerts(prev, cur)
+        updates.append((r["row"], col["lastalert"] + 1, format_state(cur, str(today))))
+        for k, lvl in fired.items():
+            alerts.append({"ticker": t, "kind": k, "level": lvl, "sig": sig,
+                           "thesis": r["thesis"], "invalid": r["invalid"]})
+    return alerts, updates, warns
+
+
+# ---------------------------------------------------------------- 메일
+def _detail(a):
+    s, k, lvl = a["sig"], a["kind"], a["level"]
+    if k == "dd":
+        return f"52주 고점 {s['hi52']:,.2f} 대비 {s['from_hi']:.1f}% (현재가 {s['last']:,.2f})"
+    if k == "su":
+        return f"최근 {SURGE_DAYS}거래일 {s['surge']:+.1f}% (현재가 {s['last']:,.2f})"
+    if lvl == 2:
+        return f"종가 {s['last']:,.2f}가 200일선 {s['sma200']:,.2f} 아래 ({s['vs_sma200']:+.1f}%)"
+    return f"종가 {s['last']:,.2f}가 200일선 {s['sma200']:,.2f}에 {s['vs_sma200']:.1f}% 이내로 접근"
+
+
+def build_email(alerts, warns, today):
+    esc = _html.escape
+    rows = ""
+    for a in alerts:
+        color = "#c62828" if a["level"] == 2 else "#e65100"
+        rows += (
+            "<tr>"
+            f"<td style='padding:6px;border:1px solid #ddd'><b>{esc(a['ticker'])}</b></td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{esc(KIND_LABEL[a['kind']])}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd;color:{color}'><b>{LEVEL_LABEL[a['level']]}</b></td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{esc(_detail(a))}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{esc(a['invalid'] or '(미기재)')}</td>"
+            "</tr>"
+        )
+    warn_html = ""
+    if warns:
+        warn_html = "<p style='color:#757575'>참고: " + esc(" / ".join(warns)) + "</p>"
+    body = (
+        "<div style='font-family:sans-serif;font-size:14px'>"
+        f"<h3>가격 기준 알림 ({esc(str(today))})</h3>"
+        "<table style='border-collapse:collapse'>"
+        "<tr style='background:#f5f5f5'><th style='padding:6px;border:1px solid #ddd'>종목</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>종류</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>단계</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>수치</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>내가 적어둔 '틀렸다고 볼 조건'</th></tr>"
+        f"{rows}</table>"
+        "<p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
+        "보유 이유(Thesis)가 아직 유효한지 뉴스·공시로 확인하는 계기로 쓰세요.</p>"
+        f"{warn_html}</div>"
+    )
+    tickers = sorted({a["ticker"] for a in alerts})
+    subject = f"[가격 알림] {tickers[0]}" + (f" 외 {len(tickers) - 1}종목" if len(tickers) > 1 else "")
+    return subject, body
+
+
+def send_email_html(subject, html_body):
+    sender = os.environ.get("EMAIL_SENDER")
+    password = os.environ.get("EMAIL_PASSWORD")
+    receiver = os.environ.get("EMAIL_RECEIVER")
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    if not (sender and password and receiver):
+        print("⚠️ 메일 설정이 없어 보내지 않았습니다.")
+        return False
+    msg = MIMEMultipart("alternative")
+    msg["Subject"], msg["From"], msg["To"] = subject, sender, receiver
+    msg.attach(MIMEText(html_body, "html", _charset="utf-8"))
+    try:
+        with smtplib.SMTP(host, port) as server:
+            server.starttls()
+            server.login(sender, password)
+            server.sendmail(sender, receiver, msg.as_string())
+        print("✅ 알림 메일 발송:", receiver)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print("❌ 메일 발송 실패:", type(e).__name__)
+        return False
+
+
+# ---------------------------------------------------------------- 외부 연결
+def fetch_closes(ticker, period="2y"):
+    import yfinance as yf
+    h = yf.Ticker(ticker).history(period=period)["Close"].dropna()
+    if h.empty:
+        raise ValueError("no data")
+    return [float(x) for x in h.tolist()], h.index[-1].date()
+
+
+def open_sheet():
+    import gspread
+    from oauth2client.service_account import ServiceAccountCredentials
+    keyfile = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    gs_id = os.environ.get("GSHEET_ID")
+    if not keyfile or not gs_id:
+        raise EnvironmentError("GOOGLE_APPLICATION_CREDENTIALS 또는 GSHEET_ID 가 설정되어 있지 않습니다.")
+    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    creds = ServiceAccountCredentials.from_json_keyfile_name(keyfile, scope)
+    return gspread.authorize(creds).open_by_key(gs_id)
+
+
+def main():
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("America/New_York"))
+    today = now.date()
+    dry = os.environ.get("DRY_RUN") == "1"
+    baseline = os.environ.get("BASELINE_ONLY") == "1"
+    if today.weekday() >= 5 and os.environ.get("FORCE_RUN") != "1":
+        print("주말이라 건너뜁니다.")
+        return 0
+
+    ws = open_sheet().worksheet(SHEET_NAME)
+    values = ws.get_all_values()
+    alerts, updates, warns = process(values, fetch_closes, today)
+
+    for w in warns:
+        print("⚠️", w)
+    print(f"점검한 종목 {len(updates)}개, 새 알림 {len(alerts)}건")
+
+    if alerts and not baseline:
+        subject, body = build_email(alerts, warns, today)
+        if dry:
+            print("[DRY_RUN] 메일 제목:", subject)
+            for a in alerts:
+                print("  -", a["ticker"], KIND_LABEL[a["kind"]], LEVEL_LABEL[a["level"]], _detail(a))
+        else:
+            send_email_html(subject, body)
+
+    if not dry:
+        for row, col, text in updates:
+            ws.update_cell(row, col, text)
+    # 점검 대상이 있는데 전부 실패했다면 워크플로가 실패로 보이게 한다.
+    if warns and not updates and any("가져오지" in w for w in warns):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
