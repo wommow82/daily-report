@@ -306,10 +306,8 @@ def _span(text, color=None, bold=False):
     return f"<span style='{';'.join(style)}'>{t}</span>" if style else t
 
 
-def signal_label(sig, kinds):
-    """투자 입장에서 본 종합 신호: (라벨, 색, 설명). 규칙 기반이며 판단·추천이 아니다.
-    점수 = 50일선 위(+1)/아래(-1) + 하락·200일선 알림(-1)/급등 알림(+1) + RSI 과매도(+1)/과매수(-1) + 거래량 많음(2배 이상)이면 같은 방향 가산.
-    합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조."""
+def signal_score(sig, kinds):
+    """종합 점수와 항목별 가감점. 반환: (합계, [(이름, 점수), ...]) - 점수가 0인 항목도 포함해 근거를 보여준다."""
     v50 = sig.get("vs_sma50")
     trend = 0 if (v50 is None or abs(v50) < SMA50_FLAT_PCT) else (1 if v50 > 0 else -1)
     direction = 0
@@ -317,17 +315,27 @@ def signal_label(sig, kinds):
         direction -= 1
     if "su" in kinds:
         direction += 1
-    score = trend + direction
+    items = [("50일선", trend), ("알림", direction)]
     rsi = sig.get("rsi")
+    rsi_pts = 0
     if rsi is not None and RSI_WEIGHT:
         if rsi >= 70:
-            score -= RSI_WEIGHT
+            rsi_pts = -RSI_WEIGHT
         elif rsi <= 30:
-            score += RSI_WEIGHT
+            rsi_pts = RSI_WEIGHT
+    items.append(("RSI", rsi_pts))
     vr = sig.get("vol_ratio")
-    if vr is not None and vr >= VOL_HIGH:
-        score += direction or trend
-    if v50 is None and not kinds:
+    vol_pts = (direction or trend) if (vr is not None and vr >= VOL_HIGH) else 0
+    items.append(("거래량", vol_pts))
+    return sum(pt for _, pt in items), items
+
+
+def signal_label(sig, kinds):
+    """투자 입장에서 본 종합 신호: (라벨, 색, 설명). 규칙 기반이며 판단·추천이 아니다.
+    점수 = 50일선 위(+1)/아래(-1) + 하락·200일선 알림(-1)/급등 알림(+1) + RSI 과매도(+1)/과매수(-1) + 거래량 많음(2배 이상)이면 같은 방향 가산.
+    합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조."""
+    score, _ = signal_score(sig, kinds)
+    if sig.get("vs_sma50") is None and not kinds:
         return "판단 보류", COLOR_NEUTRAL, "지표 데이터가 부족합니다"
     if score >= 1:
         return "긍정적", COLOR_GOOD, "강세 쪽 신호"
@@ -339,7 +347,10 @@ def signal_label(sig, kinds):
 def synthesize_html(sig, kinds):
     """참고 지표(RSI, 50일선, 거래량)와 알림 종류를 묶은 종합 칸의 HTML. 판단·추천이 아니라 지표 상태 요약이다."""
     label, color, desc = signal_label(sig, kinds)
-    head = _span(f"● {label} ({desc})", color, bold=True)
+    score, items = signal_score(sig, kinds)
+    head = _span(f"● {label} ({desc}) 점수 {score:+d}", color, bold=True)
+    breakdown = " ".join(f"{n} {pt:+d}" if pt else f"{n} 0" for n, pt in items)
+    head += "<br>" + _span(f"점수 내역: {breakdown}", COLOR_NEUTRAL)
     parts = []
     rsi = sig.get("rsi")
     if rsi is not None:
