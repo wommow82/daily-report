@@ -48,8 +48,9 @@ STALE_DAYS = 4          # 마지막 일봉이 이보다 오래되면 시세 갱�
 KINDS = ("dd", "su", "sma")
 KIND_LABEL = {"dd": "고점 대비 하락", "su": f"{SURGE_DAYS}거래일 급등", "sma": "200일선"}
 LEVEL_LABEL = {1: "주의", 2: "점검"}
-# 한국식 색 관례: 좋은 소식(상승)=빨강, 나쁜 소식(하락)=초록. 색만으로 구분하지 않도록 ▲/▼도 함께 표시한다.
-KIND_DIR = {"dd": ("▼", "#2e7d32"), "su": ("▲", "#d32f2f"), "sma": ("▼", "#2e7d32")}
+# 보유자 기준: 나쁜 소식(하락)=주황, 좋은 소식(급등)=초록. 색만으로 구분하지 않도록 ▲/▼도 함께 표시한다.
+COLOR_BAD, COLOR_GOOD = "#e65100", "#2e7d32"
+KIND_DIR = {"dd": ("▼", COLOR_BAD), "su": ("▲", COLOR_GOOD), "sma": ("▼", COLOR_BAD)}
 
 
 # ---------------------------------------------------------------- 작은 유틸
@@ -286,6 +287,52 @@ def _detail(a):
     return f"종가 {s['last']:,.2f}가 200일선 {s['sma200']:,.2f}에 {s['vs_sma200']:.1f}% 이내로 접근"
 
 
+VOL_HIGH = 2.0          # 거래량 배수가 이 이상이면 '많음' (이 스크립트의 임의 기준, 근거 있는 값 아님)
+VOL_LOW = 0.7           # 이 이하이면 '적음' (동일)
+
+
+def synthesize(sig, kinds):
+    """참고 지표(RSI, 50일선, 거래량)와 걸린 알림 종류를 규칙으로 묶은 한 줄 요약.
+    판단·추천이 아니라 지표 상태를 말로 풀어 쓴 것이다. kinds: 이 종목에 걸린 알림 종류 집합."""
+    parts = []
+    rsi = sig.get("rsi")
+    if rsi is not None:
+        zone = "과열권(70 이상)" if rsi >= 70 else "침체권(30 이하)" if rsi <= 30 else "중립권"
+        parts.append(f"RSI {rsi:.0f} {zone}")
+    v50 = sig.get("vs_sma50")
+    if v50 is not None:
+        parts.append(f"50일선 {'위' if v50 >= 0 else '아래'} {abs(v50):.1f}%")
+    vr = sig.get("vol_ratio")
+    vtxt = None
+    if vr is not None:
+        vtxt = "많음" if vr >= VOL_HIGH else "적음" if vr <= VOL_LOW else "평소 수준"
+        parts.append(f"거래량 {vr:.1f}배({vtxt})")
+    if not parts:
+        return "참고 지표를 계산할 데이터가 부족합니다."
+    down = bool(kinds & {"dd", "sma"})
+    up = "su" in kinds
+    notes = []
+    if down and vtxt == "많음":
+        notes.append("하락에 거래량이 실려 있어 매도세가 강했을 수 있습니다")
+    elif down and vtxt == "적음":
+        notes.append("거래량이 적어 하락의 강도는 약했을 수 있습니다")
+    if up and vtxt == "많음":
+        notes.append("상승에 거래량이 실려 있습니다")
+    elif up and vtxt == "적음":
+        notes.append("거래량이 적어 상승의 지속성은 확인이 필요합니다")
+    if rsi is not None:
+        if up and rsi >= 70:
+            notes.append("RSI가 높지만 강한 추세에서는 오래 유지될 수 있어 그것만으로 꺾임을 뜻하지는 않습니다")
+        if down and rsi <= 30:
+            notes.append("RSI가 낮지만 하락 추세에서는 오래 유지될 수 있어 그것만으로 반등을 뜻하지는 않습니다")
+    if v50 is not None and down and v50 < 0:
+        notes.append("중기 추세(50일선)도 아래에 있습니다")
+    text = " / ".join(parts)
+    if notes:
+        text += " → " + ". ".join(notes) + "."
+    return text
+
+
 def yahoo_url(ticker, page="chart"):
     """Yahoo Finance 링크. page: 'chart'(차트 화면) 또는 'quote'(시세·뉴스 화면)."""
     from urllib.parse import quote
@@ -308,6 +355,9 @@ def build_email(alerts, warns, today):
         )
     ref_rows = ""
     seen = set()
+    kinds_by = {}
+    for a in alerts:
+        kinds_by.setdefault(a["ticker"], set()).add(a["kind"])
     for a in alerts:
         if a["ticker"] in seen:
             continue
@@ -323,6 +373,7 @@ def build_email(alerts, warns, today):
             f"<td style='padding:6px;border:1px solid #ddd'>{rsi}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'>{vr}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'>{v50}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{esc(synthesize(s, kinds_by[a['ticker']]))}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'><a href='{yahoo_url(a['ticker'], 'chart')}'>차트</a>"
             f" · <a href='{yahoo_url(a['ticker'], 'quote')}'>시세·뉴스</a></td>"
             "</tr>"
@@ -334,6 +385,7 @@ def build_email(alerts, warns, today):
         f"<th style='padding:6px;border:1px solid #ddd'>RSI({RSI_PERIOD}일)</th>"
         f"<th style='padding:6px;border:1px solid #ddd'>거래량(직전 {VOL_WINDOW}일 평균 대비)</th>"
         "<th style='padding:6px;border:1px solid #ddd'>50일선 대비</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>종합 (자동 요약)</th>"
         "<th style='padding:6px;border:1px solid #ddd'>Yahoo Finance</th></tr>"
         f"{ref_rows}</table>"
     )
@@ -351,7 +403,7 @@ def build_email(alerts, warns, today):
         "<th style='padding:6px;border:1px solid #ddd'>내가 적어둔 '틀렸다고 볼 조건'</th></tr>"
         f"{rows}</table>"
         f"{ref_html}"
-        "<p><span style='color:#d32f2f'>빨강 ▲</span>은 상승 쪽, <span style='color:#2e7d32'>초록 ▼</span>은 하락 쪽 알림입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
+        "<p><span style='color:#2e7d32'>초록 ▲</span>은 상승(좋은 변화), <span style='color:#e65100'>주황 ▼</span>은 하락(주의할 변화) 알림입니다.</p><p style='color:#757575'>종합 요약은 규칙에 따라 지표 상태를 말로 옮긴 것이며 판단이나 추천이 아닙니다. 거래량 많음(2배 이상)·적음(0.7배 이하) 구분은 이 스크립트의 임의 기준입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
         "보유 이유(Thesis)가 아직 유효한지 뉴스·공시로 확인하는 계기로 쓰세요.</p>"
         f"{warn_html}</div>"
     )
