@@ -428,8 +428,10 @@ def send_email_html(subject, html_body):
     receiver = os.environ.get("EMAIL_RECEIVER")
     host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
     port = int(os.environ.get("SMTP_PORT", "587"))
-    if not (sender and password and receiver):
-        print("⚠️ 메일 설정이 없어 보내지 않았습니다.")
+    missing = [n for n, v in (("EMAIL_SENDER", sender), ("EMAIL_PASSWORD", password),
+                              ("EMAIL_RECEIVER", receiver)) if not v]
+    if missing:
+        print("⚠️ 메일 설정이 비어 있어 보내지 않았습니다. 비어 있는 시크릿:", ", ".join(missing))
         return False
     msg = MIMEMultipart("alternative")
     msg["Subject"], msg["From"], msg["To"] = subject, sender, receiver
@@ -442,7 +444,7 @@ def send_email_html(subject, html_body):
         print("✅ 알림 메일 발송:", receiver)
         return True
     except Exception as e:  # noqa: BLE001
-        print("❌ 메일 발송 실패:", type(e).__name__)
+        print("❌ 메일 발송 실패:", type(e).__name__, str(e)[:200])
         return False
 
 
@@ -486,18 +488,26 @@ def main():
         print("⚠️", w)
     print(f"점검한 종목 {len(updates)}개, 새 알림 {len(alerts)}건")
 
-    if alerts and not baseline:
+    mail_failed = False
+    if not alerts:
+        print("ℹ️ 새로 올라간 알림 단계가 없어 메일을 보내지 않았습니다.")
+    elif baseline:
+        print(f"ℹ️ BASELINE_ONLY=1 이라 메일을 보내지 않고 상태만 기록합니다. (새 알림 {len(alerts)}건 무시)")
+    else:
         subject, body = build_email(alerts, warns, today)
         if dry:
             print("[DRY_RUN] 메일 제목:", subject)
             for a in alerts:
                 print("  -", a["ticker"], KIND_LABEL[a["kind"]], LEVEL_LABEL[a["level"]], _detail(a))
         else:
-            send_email_html(subject, body)
+            mail_failed = not send_email_html(subject, body)
 
-    if not dry:
+    if not dry and not mail_failed:   # 메일이 실패하면 상태를 기록하지 않아 다음 실행에서 다시 시도한다
         for row, col, text in updates:
             ws.update_cell(row, col, text)
+    if mail_failed:
+        print("❌ 메일이 발송되지 않았습니다. 위 로그의 원인을 확인하세요. (상태를 기록하지 않았으므로 다음 실행에서 다시 시도합니다)")
+        return 1
     # 점검 대상이 있는데 전부 실패했다면 워크플로가 실패로 보이게 한다.
     if warns and not updates and any("가져오지" in w for w in warns):
         return 1
