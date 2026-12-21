@@ -287,28 +287,69 @@ def _detail(a):
     return f"종가 {s['last']:,.2f}가 200일선 {s['sma200']:,.2f}에 {s['vs_sma200']:.1f}% 이내로 접근"
 
 
+SMA50_FLAT_PCT = 1.0    # 50일선과의 차이가 이 % 미만이면 '보합'으로 보고 긍정/부정을 매기지 않음 (임의 기준)
 VOL_HIGH = 2.0          # 거래량 배수가 이 이상이면 '많음' (이 스크립트의 임의 기준, 근거 있는 값 아님)
 VOL_LOW = 0.7           # 이 이하이면 '적음' (동일)
 
 
-def synthesize(sig, kinds):
-    """참고 지표(RSI, 50일선, 거래량)와 걸린 알림 종류를 규칙으로 묶은 한 줄 요약.
-    판단·추천이 아니라 지표 상태를 말로 풀어 쓴 것이다. kinds: 이 종목에 걸린 알림 종류 집합."""
+COLOR_NEUTRAL = "#757575"
+
+
+def _span(text, color=None, bold=False):
+    style = []
+    if color:
+        style.append(f"color:{color}")
+    if bold:
+        style.append("font-weight:bold")
+    t = _html.escape(text)
+    return f"<span style='{';'.join(style)}'>{t}</span>" if style else t
+
+
+def signal_label(sig, kinds):
+    """투자 입장에서 본 종합 신호: (라벨, 색, 설명). 규칙 기반이며 판단·추천이 아니다.
+    점수 = 50일선 위(+1)/아래(-1) + 하락·200일선 알림(-1)/급등 알림(+1) + 거래량 많음(2배 이상)이면 같은 방향 가산.
+    합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조."""
+    v50 = sig.get("vs_sma50")
+    trend = 0 if (v50 is None or abs(v50) < SMA50_FLAT_PCT) else (1 if v50 > 0 else -1)
+    direction = 0
+    if kinds & {"dd", "sma"}:
+        direction -= 1
+    if "su" in kinds:
+        direction += 1
+    score = trend + direction
+    vr = sig.get("vol_ratio")
+    if vr is not None and vr >= VOL_HIGH:
+        score += direction or trend
+    if v50 is None and not kinds:
+        return "판단 보류", COLOR_NEUTRAL, "지표 데이터가 부족합니다"
+    if score >= 1:
+        return "긍정적", COLOR_GOOD, "강세 쪽 신호"
+    if score <= -1:
+        return "부정적", COLOR_BAD, "약세 쪽 신호"
+    return "혼조", COLOR_NEUTRAL, "신호가 엇갈림"
+
+
+def synthesize_html(sig, kinds):
+    """참고 지표(RSI, 50일선, 거래량)와 알림 종류를 묶은 종합 칸의 HTML. 판단·추천이 아니라 지표 상태 요약이다."""
+    label, color, desc = signal_label(sig, kinds)
+    head = _span(f"● {label} ({desc})", color, bold=True)
     parts = []
     rsi = sig.get("rsi")
     if rsi is not None:
-        zone = "과열권(70 이상)" if rsi >= 70 else "침체권(30 이하)" if rsi <= 30 else "중립권"
-        parts.append(f"RSI {rsi:.0f} {zone}")
+        zone = "과매수" if rsi >= 70 else "과매도" if rsi <= 30 else "중립"
+        parts.append(_span(f"RSI {rsi:.0f} {zone}", None, bold=(zone != "중립")))
     v50 = sig.get("vs_sma50")
     if v50 is not None:
-        parts.append(f"50일선 {'위' if v50 >= 0 else '아래'} {abs(v50):.1f}%")
+        if abs(v50) < SMA50_FLAT_PCT:
+            c, w = COLOR_NEUTRAL, "보합"
+        else:
+            c, w = (COLOR_GOOD, "긍정") if v50 > 0 else (COLOR_BAD, "부정")
+        parts.append(_span(f"50일선 {'위' if v50 >= 0 else '아래'} {abs(v50):.1f}% ({w})", c, bold=True))
     vr = sig.get("vol_ratio")
     vtxt = None
     if vr is not None:
         vtxt = "많음" if vr >= VOL_HIGH else "적음" if vr <= VOL_LOW else "평소 수준"
-        parts.append(f"거래량 {vr:.1f}배({vtxt})")
-    if not parts:
-        return "참고 지표를 계산할 데이터가 부족합니다."
+        parts.append(_span(f"거래량 {vr:.1f}배({vtxt})"))
     down = bool(kinds & {"dd", "sma"})
     up = "su" in kinds
     notes = []
@@ -321,16 +362,18 @@ def synthesize(sig, kinds):
     elif up and vtxt == "적음":
         notes.append("거래량이 적어 상승의 지속성은 확인이 필요합니다")
     if rsi is not None:
-        if up and rsi >= 70:
-            notes.append("RSI가 높지만 강한 추세에서는 오래 유지될 수 있어 그것만으로 꺾임을 뜻하지는 않습니다")
-        if down and rsi <= 30:
-            notes.append("RSI가 낮지만 하락 추세에서는 오래 유지될 수 있어 그것만으로 반등을 뜻하지는 않습니다")
+        if rsi >= 70:
+            notes.append("RSI 과매수여도 강한 추세에서는 오래 유지될 수 있어 그것만으로 꺾임을 뜻하지는 않습니다")
+        if rsi <= 30:
+            notes.append("RSI 과매도여도 하락 추세에서는 오래 유지될 수 있어 그것만으로 반등을 뜻하지는 않습니다")
     if v50 is not None and down and v50 < 0:
         notes.append("중기 추세(50일선)도 아래에 있습니다")
-    text = " / ".join(parts)
+    html = head
+    if parts:
+        html += "<br>" + " / ".join(parts)
     if notes:
-        text += " → " + ". ".join(notes) + "."
-    return text
+        html += "<br>" + _html.escape(". ".join(notes) + ".")
+    return html
 
 
 def yahoo_url(ticker, page="chart"):
@@ -374,15 +417,17 @@ def build_email(alerts, warns, today):
         s = a["sig"]
         rsi = f"{s['rsi']:.0f}" if s.get("rsi") is not None else "계산 불가"
         vr = f"{s['vol_ratio']:.1f}배" if s.get("vol_ratio") is not None else "계산 불가"
-        v50 = s.get("vs_sma50")
-        v50 = "계산 불가" if v50 is None else f"{v50:+.1f}%"
+        v50n = s.get("vs_sma50")
+        v50 = "계산 불가" if v50n is None else f"{v50n:+.1f}%"
+        v50c = (COLOR_NEUTRAL if (v50n is None or abs(v50n) < SMA50_FLAT_PCT)
+                else (COLOR_GOOD if v50n > 0 else COLOR_BAD))
         ref_rows += (
             "<tr>"
             f"<td style='padding:6px;border:1px solid #ddd'><b>{esc(a['ticker'])}</b></td>"
             f"<td style='padding:6px;border:1px solid #ddd'>{rsi}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'>{vr}</td>"
-            f"<td style='padding:6px;border:1px solid #ddd'>{v50}</td>"
-            f"<td style='padding:6px;border:1px solid #ddd'>{esc(synthesize(s, kinds_by[a['ticker']]))}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd;color:{v50c};font-weight:bold'>{v50}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{synthesize_html(s, kinds_by[a['ticker']])}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'><a href='{yahoo_url(a['ticker'], 'chart')}'>차트</a>"
             f" · <a href='{yahoo_url(a['ticker'], 'quote')}'>시세·뉴스</a>"
             f" · <a href='{translated_url(a['ticker'], 'quote')}'>시세·뉴스(번역)</a></td>"
@@ -413,7 +458,7 @@ def build_email(alerts, warns, today):
         "<th style='padding:6px;border:1px solid #ddd'>내가 적어둔 '틀렸다고 볼 조건'</th></tr>"
         f"{rows}</table>"
         f"{ref_html}"
-        "<p><span style='color:#2e7d32'>초록 ▲</span>은 상승(좋은 변화), <span style='color:#e65100'>주황 ▼</span>은 하락(주의할 변화) 알림입니다.</p><p style='color:#757575'>종합 요약은 규칙에 따라 지표 상태를 말로 옮긴 것이며 판단이나 추천이 아닙니다. 거래량 많음(2배 이상)·적음(0.7배 이하) 구분은 이 스크립트의 임의 기준입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
+        "<p><span style='color:#2e7d32'>초록 ▲</span>은 상승(좋은 변화), <span style='color:#e65100'>주황 ▼</span>은 하락(주의할 변화) 알림입니다.</p><p style='color:#757575'>종합 신호 규칙(이 스크립트의 임의 기준): 50일선 위 +1·아래 -1(차이 1% 미만은 보합 0), 하락·200일선 알림 -1·급등 알림 +1, 거래량 2배 이상이면 같은 방향으로 한 번 더 가산. 합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조. RSI 70 이상 과매수, 30 이하 과매도(일반적 기준). 판단이나 추천이 아닙니다. 거래량 많음(2배 이상)·적음(0.7배 이하) 구분도 임의 기준입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
         "보유 이유(Thesis)가 아직 유효한지 뉴스·공시로 확인하는 계기로 쓰세요.</p>"
         f"{warn_html}</div>"
     )
