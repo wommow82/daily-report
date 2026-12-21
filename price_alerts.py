@@ -288,6 +288,7 @@ def _detail(a):
 
 
 SMA50_FLAT_PCT = 1.0    # 50일선과의 차이가 이 % 미만이면 '보합'으로 보고 긍정/부정을 매기지 않음 (임의 기준)
+RSI_WEIGHT = 1          # RSI 과매수(70 이상) -점, 과매도(30 이하) +점. 0으로 두면 점수에서 제외 (전통적 해석을 따른 임의 기준)
 VOL_HIGH = 2.0          # 거래량 배수가 이 이상이면 '많음' (이 스크립트의 임의 기준, 근거 있는 값 아님)
 VOL_LOW = 0.7           # 이 이하이면 '적음' (동일)
 
@@ -307,7 +308,7 @@ def _span(text, color=None, bold=False):
 
 def signal_label(sig, kinds):
     """투자 입장에서 본 종합 신호: (라벨, 색, 설명). 규칙 기반이며 판단·추천이 아니다.
-    점수 = 50일선 위(+1)/아래(-1) + 하락·200일선 알림(-1)/급등 알림(+1) + 거래량 많음(2배 이상)이면 같은 방향 가산.
+    점수 = 50일선 위(+1)/아래(-1) + 하락·200일선 알림(-1)/급등 알림(+1) + RSI 과매도(+1)/과매수(-1) + 거래량 많음(2배 이상)이면 같은 방향 가산.
     합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조."""
     v50 = sig.get("vs_sma50")
     trend = 0 if (v50 is None or abs(v50) < SMA50_FLAT_PCT) else (1 if v50 > 0 else -1)
@@ -317,6 +318,12 @@ def signal_label(sig, kinds):
     if "su" in kinds:
         direction += 1
     score = trend + direction
+    rsi = sig.get("rsi")
+    if rsi is not None and RSI_WEIGHT:
+        if rsi >= 70:
+            score -= RSI_WEIGHT
+        elif rsi <= 30:
+            score += RSI_WEIGHT
     vr = sig.get("vol_ratio")
     if vr is not None and vr >= VOL_HIGH:
         score += direction or trend
@@ -391,7 +398,7 @@ def translated_url(ticker, page="quote", lang="ko"):
             f"?_x_tr_sl=en&_x_tr_tl={lang}&_x_tr_hl={lang}&_x_tr_pto=wapp")
 
 
-def build_email(alerts, warns, today):
+def build_email(alerts, warns, today, market=None):
     esc = _html.escape
     rows = ""
     for a in alerts:
@@ -444,6 +451,13 @@ def build_email(alerts, warns, today):
         "<th style='padding:6px;border:1px solid #ddd'>Yahoo Finance</th></tr>"
         f"{ref_rows}</table>"
     )
+    market_html = ""
+    if market:
+        items = "".join(f"<li><b>{esc(k)}</b>: {esc(v)}</li>" for k, v in market)
+        market_html = (
+            "<p style='margin-bottom:4px'><b>시장 배경</b> (참고용, 종합 신호 점수에는 반영하지 않음)</p>"
+            f"<ul style='margin-top:0'>{items}</ul>"
+        )
     warn_html = ""
     if warns:
         warn_html = "<p style='color:#757575'>참고: " + esc(" / ".join(warns)) + "</p>"
@@ -458,7 +472,8 @@ def build_email(alerts, warns, today):
         "<th style='padding:6px;border:1px solid #ddd'>내가 적어둔 '틀렸다고 볼 조건'</th></tr>"
         f"{rows}</table>"
         f"{ref_html}"
-        "<p><span style='color:#2e7d32'>초록 ▲</span>은 상승(좋은 변화), <span style='color:#e65100'>주황 ▼</span>은 하락(주의할 변화) 알림입니다.</p><p style='color:#757575'>종합 신호 규칙(이 스크립트의 임의 기준): 50일선 위 +1·아래 -1(차이 1% 미만은 보합 0), 하락·200일선 알림 -1·급등 알림 +1, 거래량 2배 이상이면 같은 방향으로 한 번 더 가산. 합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조. RSI 70 이상 과매수, 30 이하 과매도(일반적 기준). 판단이나 추천이 아닙니다. 거래량 많음(2배 이상)·적음(0.7배 이하) 구분도 임의 기준입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
+        f"{market_html}"
+        "<p><span style='color:#2e7d32'>초록 ▲</span>은 상승(좋은 변화), <span style='color:#e65100'>주황 ▼</span>은 하락(주의할 변화) 알림입니다.</p><p style='color:#757575'>종합 신호 규칙(이 스크립트의 임의 기준): 50일선 위 +1·아래 -1(차이 1% 미만은 보합 0), 하락·200일선 알림 -1·급등 알림 +1, RSI 과매도(30 이하) +1·과매수(70 이상) -1, 거래량 2배 이상이면 같은 방향으로 한 번 더 가산. 합계 +1 이상 긍정적, -1 이하 부정적, 0 혼조. RSI 70 이상 과매수, 30 이하 과매도(일반적 기준). 판단이나 추천이 아닙니다. 거래량 많음(2배 이상)·적음(0.7배 이하) 구분도 임의 기준입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
         "보유 이유(Thesis)가 아직 유효한지 뉴스·공시로 확인하는 계기로 쓰세요.</p>"
         f"{warn_html}</div>"
     )
@@ -491,6 +506,108 @@ def send_email_html(subject, html_body):
     except Exception as e:  # noqa: BLE001
         print("❌ 메일 발송 실패:", type(e).__name__, str(e)[:200])
         return False
+
+
+
+# ---------------------------------------------------------------- 시장 배경 (표시 전용, 종합 신호 점수에는 넣지 않음)
+CAPE_CSV_URL = "https://datahub.io/core/s-and-p-500/_r/-/data/data.csv"   # 쉴러 데이터(월별). 컬럼 PE10 = CAPE
+
+
+def _sma_pos(closes, n):
+    if len(closes) < n:
+        return None
+    m = sum(closes[-n:]) / n
+    return (closes[-1] / m - 1) * 100
+
+
+def parse_cape_csv(text):
+    """CSV 텍스트에서 (마지막 유효 CAPE, 날짜, 역대 평균). 0 또는 빈칸은 '값 없음'으로 보고 건너뛴다."""
+    import csv
+    import io
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows:
+        return None
+    head = [h.strip().lower() for h in rows[0]]
+    if "pe10" not in head:
+        return None
+    ci = head.index("pe10")
+    vals = []
+    for r in rows[1:]:
+        if len(r) <= ci:
+            continue
+        v = parse_num(r[ci])
+        if v is not None and v > 0:
+            vals.append((r[0].strip(), v))
+    if not vals:
+        return None
+    avg = sum(v for _, v in vals) / len(vals)
+    return vals[-1][1], vals[-1][0], avg
+
+
+def _fetch_text(url, timeout=20):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def market_context(fetch_fn=None, text_fn=None, info_fn=None):
+    """시장 배경 줄 목록 [(라벨, 문장)]. 항목마다 따로 시도하고, 못 읽은 항목은 조용히 뺀다(로그에만 남김)."""
+    fetch_fn = fetch_fn or fetch_closes
+    text_fn = text_fn or _fetch_text
+    out = []
+
+    for name, tk in (("S&P 500", "^GSPC"), ("나스닥", "^IXIC")):
+        try:
+            closes = fetch_fn(tk)[0]
+            p50, p200 = _sma_pos(closes, 50), _sma_pos(closes, 200)
+            if p50 is None and p200 is None:
+                raise ValueError("데이터 부족")
+            parts = []
+            if p50 is not None:
+                parts.append(f"50일선 대비 {p50:+.1f}%")
+            if p200 is not None:
+                parts.append(f"200일선 대비 {p200:+.1f}%")
+            out.append((name, ", ".join(parts)))
+        except Exception as e:
+            print(f"ℹ️ 시장 배경 {name} 생략: {type(e).__name__} {str(e)[:100]}")
+
+    try:
+        closes = fetch_fn("^VIX")[0]
+        out.append(("VIX", f"{closes[-1]:.1f} (장기 평균은 대략 20 안팎으로 알려져 있음)"))
+    except Exception as e:
+        print(f"ℹ️ 시장 배경 VIX 생략: {type(e).__name__} {str(e)[:100]}")
+
+    try:
+        closes = fetch_fn("^TNX")[0]
+        out.append(("미 10년 금리", f"{closes[-1]:.2f}%"))
+    except Exception as e:
+        print(f"ℹ️ 시장 배경 10년 금리 생략: {type(e).__name__} {str(e)[:100]}")
+
+    try:
+        got = parse_cape_csv(text_fn(CAPE_CSV_URL))
+        if not got:
+            raise ValueError("PE10 값을 찾지 못함")
+        cur, date, avg = got
+        out.append(("쉴러 CAPE", f"{cur:.1f} ({date} 기준 월별 자료, 이 자료 전체 기간 평균 {avg:.1f})"))
+    except Exception as e:
+        print(f"ℹ️ 시장 배경 CAPE 생략: {type(e).__name__} {str(e)[:100]}")
+
+    try:
+        if info_fn is None:
+            import yfinance as yf
+            info_fn = lambda: (yf.Ticker("SPY").info or {})
+        info = info_fn()
+        fpe, tpe = parse_num(info.get("forwardPE")), parse_num(info.get("trailingPE"))
+        if fpe:
+            out.append(("SPY 선행 P/E", f"{fpe:.1f} (야후 제공값, 출처마다 계산 방식이 달라 다른 사이트 수치와 직접 비교 불가)"))
+        elif tpe:
+            out.append(("SPY 후행 P/E", f"{tpe:.1f} (야후 제공값, 선행 P/E는 제공되지 않음)"))
+        else:
+            print("ℹ️ 시장 배경 SPY P/E 생략: 야후가 값을 주지 않음")
+    except Exception as e:
+        print(f"ℹ️ 시장 배경 SPY P/E 생략: {type(e).__name__} {str(e)[:100]}")
+    return out
 
 
 # ---------------------------------------------------------------- 외부 연결
@@ -539,7 +656,8 @@ def main():
     elif baseline:
         print(f"ℹ️ BASELINE_ONLY=1 이라 메일을 보내지 않고 상태만 기록합니다. (새 알림 {len(alerts)}건 무시)")
     else:
-        subject, body = build_email(alerts, warns, today)
+        market = market_context()
+        subject, body = build_email(alerts, warns, today, market)
         if dry:
             print("[DRY_RUN] 메일 제목:", subject)
             for a in alerts:
