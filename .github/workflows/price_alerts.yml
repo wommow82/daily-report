@@ -1,0 +1,42 @@
+name: Price Alerts (Thesis)
+
+on:
+  workflow_dispatch: {}       # Apps Script가 정해둔 시각에 이 워크플로(price_alerts.yml)를 호출하거나 수동 실행
+
+jobs:
+  check-and-notify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements_ver4.txt
+
+      - name: Write Google credentials (from Secrets)
+        run: |
+          echo '${{ secrets.GOOGLE_APPLICATION_CREDENTIALS_JSON }}' > service_account.json
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$PWD/service_account.json" >> $GITHUB_ENV
+
+      - name: Run price alerts
+        env:
+          GSHEET_ID: ${{ secrets.GSHEET_ID }}
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVER: ${{ secrets.EMAIL_RECEIVER }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          # 처음 한 번은 아래 줄의 주석을 풀어 실행하세요: 메일 없이 현재 상태만 LastAlert 에 기록합니다.
+          # BASELINE_ONLY: '1'
+          # 시트·메일을 건드리지 않고 결과만 로그로 보려면:
+          # DRY_RUN: '1'
+        run: |
+          python price_alerts.py
