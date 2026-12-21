@@ -339,6 +339,15 @@ def yahoo_url(ticker, page="chart"):
     return f"https://finance.yahoo.com/{page}/{quote(str(ticker).strip(), safe='')}/"
 
 
+def translated_url(ticker, page="quote", lang="ko"):
+    """Google 번역 프록시(translate.goog)를 거쳐 한국어로 번역된 Yahoo Finance 주소.
+    주의: 페이지가 자바스크립트로 그려지면 번역이 비어 보일 수 있다. 원래 링크는 그대로 함께 제공한다."""
+    from urllib.parse import quote
+    t = quote(str(ticker).strip(), safe="")
+    return (f"https://finance-yahoo-com.translate.goog/{page}/{t}/"
+            f"?_x_tr_sl=en&_x_tr_tl={lang}&_x_tr_hl={lang}&_x_tr_pto=wapp")
+
+
 def build_email(alerts, warns, today):
     esc = _html.escape
     rows = ""
@@ -375,7 +384,8 @@ def build_email(alerts, warns, today):
             f"<td style='padding:6px;border:1px solid #ddd'>{v50}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'>{esc(synthesize(s, kinds_by[a['ticker']]))}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'><a href='{yahoo_url(a['ticker'], 'chart')}'>차트</a>"
-            f" · <a href='{yahoo_url(a['ticker'], 'quote')}'>시세·뉴스</a></td>"
+            f" · <a href='{yahoo_url(a['ticker'], 'quote')}'>시세·뉴스</a>"
+            f" · <a href='{translated_url(a['ticker'], 'quote')}'>시세·뉴스(번역)</a></td>"
             "</tr>"
         )
     ref_html = (
