@@ -15,6 +15,8 @@ Thesis 탭 열 (이름은 대소문자·공백·밑줄 무시, 순서 무관)
   Sma200Alert                           <- Y 이면 200일선 점검 (근접=주의, 종가 이탈=점검)
   LastAlert                             <- 이 스크립트가 기록 (사람이 고치지 않음)
   빈 칸인 기준은 쓰지 않는다.
+  메일에는 참고 정보로 RSI(14일), 50일선 대비 위치, 거래량 배수(직전 20거래일 평균 대비)가 함께 실린다.
+  이 둘은 알림 조건이 아니라 판단 재료이며, 시트 설정은 필요 없다.
 
 환경변수
   GSHEET_ID, GOOGLE_APPLICATION_CREDENTIALS            (시트)
@@ -39,11 +41,15 @@ SHEET_NAME = os.environ.get("THESIS_SHEET", "Thesis")
 BARS_52W = 252          # 52주 고점 계산에 쓰는 거래일 수 (기존 리포트의 기술지표와 같음)
 SURGE_DAYS = 5          # 급등 판단 기간(거래일)
 SMA_NEAR_PCT = 3.0      # 200일선 위로 이 % 이내면 '주의'
+RSI_PERIOD = 14         # 참고용 RSI 기간 (기존 리포트의 기술지표와 같음)
+VOL_WINDOW = 20         # 참고용 거래량 비교 기준: 직전 20거래일 평균
 STALE_DAYS = 4          # 마지막 일봉이 이보다 오래되면 시세 갱신 지연으로 보고 건너뜀
 
 KINDS = ("dd", "su", "sma")
 KIND_LABEL = {"dd": "고점 대비 하락", "su": f"{SURGE_DAYS}거래일 급등", "sma": "200일선"}
 LEVEL_LABEL = {1: "주의", 2: "점검"}
+# 한국식 색 관례: 좋은 소식(상승)=빨강, 나쁜 소식(하락)=초록. 색만으로 구분하지 않도록 ▲/▼도 함께 표시한다.
+KIND_DIR = {"dd": ("▼", "#2e7d32"), "su": ("▲", "#d32f2f"), "sma": ("▼", "#2e7d32")}
 
 
 # ---------------------------------------------------------------- 작은 유틸
@@ -67,7 +73,46 @@ def parse_flag(v):
 
 
 # ---------------------------------------------------------------- 계산
-def compute_signals(closes):
+def rsi_wilder(closes, period=RSI_PERIOD):
+    """Wilder 방식 RSI. 데이터가 period+1개 미만이면 None. (참고용 값, 알림 조건에는 쓰지 않음)"""
+    if len(closes) < period + 1:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    avg_g = sum(gains[:period]) / period
+    avg_l = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_g = (avg_g * (period - 1) + gains[i]) / period
+        avg_l = (avg_l * (period - 1) + losses[i]) / period
+    if avg_l == 0:
+        return 100.0
+    rs = avg_g / avg_l
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def volume_ratio(volumes, window=VOL_WINDOW):
+    """마지막 날 거래량 / 직전 window일 평균 거래량. 계산 불가면 None. (참고용)"""
+    if not volumes:
+        return None
+    v = []
+    for x in volumes:
+        try:
+            f = float(x)
+        except (TypeError, ValueError):
+            continue
+        v.append(f)
+    if len(v) < window + 1:
+        return None
+    base = sum(v[-1 - window:-1]) / window
+    if base <= 0:
+        return None
+    return v[-1] / base
+
+
+def compute_signals(closes, volumes=None):
     """종가 리스트(오래된 것 -> 최근)로 지표 계산. 데이터가 너무 적으면 None."""
     c = []
     for x in closes:
@@ -88,8 +133,16 @@ def compute_signals(closes):
         "surge": (last / c[-1 - SURGE_DAYS] - 1.0) * 100.0,
         "sma200": None,
         "vs_sma200": None,
+        "sma50": None,
+        "vs_sma50": None,
         "bars": len(c),
+        "rsi": rsi_wilder(c),
+        "vol_ratio": volume_ratio(volumes),
     }
+    if len(c) >= 50:
+        sma50 = sum(c[-50:]) / 50.0
+        sig["sma50"] = sma50
+        sig["vs_sma50"] = (last / sma50 - 1.0) * 100.0
     if len(c) >= 200:
         sma = sum(c[-200:]) / 200.0
         sig["sma200"] = sma
@@ -190,20 +243,22 @@ def read_rules(values):
 
 def process(values, fetch_fn, today):
     """핵심 로직. 시트 값을 받아 (알림 목록, 상태 갱신 목록, 경고 목록)을 돌려준다.
-    fetch_fn(ticker) -> (종가 리스트, 마지막 일봉 날짜)   예외를 던지면 그 종목만 건너뛴다."""
+    fetch_fn(ticker) -> (종가 리스트, 마지막 일봉 날짜[, 거래량 리스트])   예외를 던지면 그 종목만 건너뛴다."""
     rules, col, warns = read_rules(values)
     alerts, updates = [], []
     for r in rules:
         t = r["ticker"]
         try:
-            closes, last_date = fetch_fn(t)
+            got = fetch_fn(t)
+            closes, last_date = got[0], got[1]
+            volumes = got[2] if len(got) > 2 else None
         except Exception as e:  # noqa: BLE001  종목 하나의 실패가 전체를 막지 않게
             warns.append(f"{t}: 시세를 가져오지 못했습니다 ({type(e).__name__}).")
             continue
         if last_date is not None and (today - last_date).days > STALE_DAYS:
             warns.append(f"{t}: 마지막 일봉이 {last_date}라 시세 갱신 지연으로 보고 건너뜁니다.")
             continue
-        sig = compute_signals(closes)
+        sig = compute_signals(closes, volumes)
         if sig is None:
             warns.append(f"{t}: 일봉 데이터가 부족해 건너뜁니다.")
             continue
@@ -231,20 +286,57 @@ def _detail(a):
     return f"종가 {s['last']:,.2f}가 200일선 {s['sma200']:,.2f}에 {s['vs_sma200']:.1f}% 이내로 접근"
 
 
+def yahoo_url(ticker, page="chart"):
+    """Yahoo Finance 링크. page: 'chart'(차트 화면) 또는 'quote'(시세·뉴스 화면)."""
+    from urllib.parse import quote
+    return f"https://finance.yahoo.com/{page}/{quote(str(ticker).strip(), safe='')}/"
+
+
 def build_email(alerts, warns, today):
     esc = _html.escape
     rows = ""
     for a in alerts:
-        color = "#c62828" if a["level"] == 2 else "#e65100"
+        arrow, color = KIND_DIR[a["kind"]]
         rows += (
             "<tr>"
-            f"<td style='padding:6px;border:1px solid #ddd'><b>{esc(a['ticker'])}</b></td>"
-            f"<td style='padding:6px;border:1px solid #ddd'>{esc(KIND_LABEL[a['kind']])}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd;color:{color}'><b>{arrow} {esc(a['ticker'])}</b></td>"
+            f"<td style='padding:6px;border:1px solid #ddd;color:{color}'>{esc(KIND_LABEL[a['kind']])}</td>"
             f"<td style='padding:6px;border:1px solid #ddd;color:{color}'><b>{LEVEL_LABEL[a['level']]}</b></td>"
-            f"<td style='padding:6px;border:1px solid #ddd'>{esc(_detail(a))}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd;color:{color}'>{esc(_detail(a))}</td>"
             f"<td style='padding:6px;border:1px solid #ddd'>{esc(a['invalid'] or '(미기재)')}</td>"
             "</tr>"
         )
+    ref_rows = ""
+    seen = set()
+    for a in alerts:
+        if a["ticker"] in seen:
+            continue
+        seen.add(a["ticker"])
+        s = a["sig"]
+        rsi = f"{s['rsi']:.0f}" if s.get("rsi") is not None else "계산 불가"
+        vr = f"{s['vol_ratio']:.1f}배" if s.get("vol_ratio") is not None else "계산 불가"
+        v50 = s.get("vs_sma50")
+        v50 = "계산 불가" if v50 is None else f"{v50:+.1f}%"
+        ref_rows += (
+            "<tr>"
+            f"<td style='padding:6px;border:1px solid #ddd'><b>{esc(a['ticker'])}</b></td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{rsi}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{vr}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd'>{v50}</td>"
+            f"<td style='padding:6px;border:1px solid #ddd'><a href='{yahoo_url(a['ticker'], 'chart')}'>차트</a>"
+            f" · <a href='{yahoo_url(a['ticker'], 'quote')}'>시세·뉴스</a></td>"
+            "</tr>"
+        )
+    ref_html = (
+        "<p style='margin-bottom:4px'><b>참고 정보</b> (알림 조건이 아니라 판단 재료입니다)</p>"
+        "<table style='border-collapse:collapse'>"
+        "<tr style='background:#f5f5f5'><th style='padding:6px;border:1px solid #ddd'>종목</th>"
+        f"<th style='padding:6px;border:1px solid #ddd'>RSI({RSI_PERIOD}일)</th>"
+        f"<th style='padding:6px;border:1px solid #ddd'>거래량(직전 {VOL_WINDOW}일 평균 대비)</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>50일선 대비</th>"
+        "<th style='padding:6px;border:1px solid #ddd'>Yahoo Finance</th></tr>"
+        f"{ref_rows}</table>"
+    )
     warn_html = ""
     if warns:
         warn_html = "<p style='color:#757575'>참고: " + esc(" / ".join(warns)) + "</p>"
@@ -258,7 +350,8 @@ def build_email(alerts, warns, today):
         "<th style='padding:6px;border:1px solid #ddd'>수치</th>"
         "<th style='padding:6px;border:1px solid #ddd'>내가 적어둔 '틀렸다고 볼 조건'</th></tr>"
         f"{rows}</table>"
-        "<p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
+        f"{ref_html}"
+        "<p><span style='color:#d32f2f'>빨강 ▲</span>은 상승 쪽, <span style='color:#2e7d32'>초록 ▼</span>은 하락 쪽 알림입니다.</p><p>이 알림은 가격이 정해둔 기준에 걸렸다는 사실만 알립니다. 매수·매도 신호가 아닙니다. "
         "보유 이유(Thesis)가 아직 유효한지 뉴스·공시로 확인하는 계기로 쓰세요.</p>"
         f"{warn_html}</div>"
     )
@@ -294,10 +387,11 @@ def send_email_html(subject, html_body):
 # ---------------------------------------------------------------- 외부 연결
 def fetch_closes(ticker, period="2y"):
     import yfinance as yf
-    h = yf.Ticker(ticker).history(period=period)["Close"].dropna()
-    if h.empty:
+    df = yf.Ticker(ticker).history(period=period).dropna(subset=["Close"])
+    if df.empty:
         raise ValueError("no data")
-    return [float(x) for x in h.tolist()], h.index[-1].date()
+    vols = [float(x) for x in df["Volume"].fillna(0).tolist()] if "Volume" in df else None
+    return [float(x) for x in df["Close"].tolist()], df.index[-1].date(), vols
 
 
 def open_sheet():
