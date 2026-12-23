@@ -145,15 +145,68 @@ def load_identifications_df(
 # 4) Alert Logic
 # ======================
 
+def min_window_days() -> int:
+    """알림 구간의 최소 일수. 확인이 월 1일·15일뿐이라 확인일 사이(최대 17일)에 구간이 지나가 버리지 않게 한다.
+    시트의 AlertDaysBefore가 이보다 작아도 이 값만큼은 앞당겨 알린다. IDENT_MIN_WINDOW_DAYS=0 이면 보정하지 않는다."""
+    try:
+        return max(0, int(os.getenv("IDENT_MIN_WINDOW_DAYS", "17")))
+    except ValueError:
+        return 17
+
+
 def find_ids_to_alert(df_ids: pd.DataFrame, today: dt.date) -> pd.DataFrame:
     df = df_ids.copy()
     df = df[df["Active"] & df["ExpiryDate"].notna()].copy()
     if df.empty:
         return df
     df["DaysToExpiry"]    = (df["ExpiryDate"] - today).apply(lambda x: x.days)
+    df["AlertDaysBefore"] = df["AlertDaysBefore"].clip(lower=min_window_days())   # 보정된 값을 카드 표시에도 쓴다
     cond_in_window        = (df["DaysToExpiry"] >= 0) & (df["DaysToExpiry"] <= df["AlertDaysBefore"])
     cond_not_alerted_today = df["LastAlertDate"].isna() | (df["LastAlertDate"] < today)
     return df[cond_in_window & cond_not_alerted_today].copy()
+
+
+def find_expired(df_ids: pd.DataFrame, today: dt.date) -> pd.DataFrame:
+    """이미 만료된(만료일이 오늘보다 앞선) 활성 신분증. 갱신하거나 시트에서 Active를 끌 때까지 매번 나온다.
+    LastAlertDate와 상관없이 모든 정기 확인 메일에 들어간다(중복 방지 대상이 아님)."""
+    df = df_ids.copy()
+    df = df[df["Active"] & df["ExpiryDate"].notna()].copy()
+    if df.empty:
+        return df
+    df["DaysToExpiry"] = (df["ExpiryDate"] - today).apply(lambda x: x.days)
+    df = df[df["DaysToExpiry"] < 0].copy()
+    return df.sort_values(["DaysToExpiry", "PersonName"], ascending=[True, True])
+
+
+def build_expired_section_html(df_expired: pd.DataFrame) -> str:
+    """메일 맨 위에 넣는 빨간 '이미 만료됨' 구역. 없으면 빈 문자열."""
+    if df_expired is None or df_expired.empty:
+        return ""
+    rows = ""
+    for _, r in df_expired.iterrows():
+        over = abs(int(r["DaysToExpiry"]))
+        rows += (
+            "<tr>"
+            f"<td style='padding:6px 8px;border:1px solid #f5c2c0;'>{_esc(r.get('PersonName'))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #f5c2c0;'>{_esc(r.get('IDType'))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #f5c2c0;'>{_esc(r.get('Country'))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #f5c2c0;'>{_esc(r.get('ExpiryDate'))}</td>"
+            f"<td style='padding:6px 8px;border:1px solid #f5c2c0;text-align:right;color:#b42318;font-weight:700;'>{over}일 지남</td>"
+            "</tr>"
+        )
+    return (
+        "<div style='margin:0 0 16px;padding:12px 14px;background:#FFF1F0;border:1.5px solid #FF4D4F;border-radius:10px;'>"
+        f"<div style='font-size:14px;font-weight:800;color:#b42318;margin-bottom:8px;'>⚠️ 이미 만료됨 {len(df_expired)}건</div>"
+        "<table style='border-collapse:collapse;font-size:12px;width:100%;background:#fff;'>"
+        "<tr style='background:#fff7f6;'><th style='padding:6px 8px;border:1px solid #f5c2c0;'>이름</th>"
+        "<th style='padding:6px 8px;border:1px solid #f5c2c0;'>종류</th>"
+        "<th style='padding:6px 8px;border:1px solid #f5c2c0;'>국가</th>"
+        "<th style='padding:6px 8px;border:1px solid #f5c2c0;'>만료일</th>"
+        "<th style='padding:6px 8px;border:1px solid #f5c2c0;'>경과</th></tr>"
+        f"{rows}</table>"
+        "<div style='font-size:11px;color:#9ca3af;margin-top:6px;'>갱신했다면 시트의 ExpiryDate를 새 만료일로 고치고, 더 이상 관리하지 않는 신분증이면 Active를 꺼 주세요. 그전까지는 확인 메일마다 표시됩니다.</div>"
+        "</div>"
+    )
 
 
 # ======================
@@ -230,6 +283,7 @@ def build_all_alerts_html(
     df_alerts: pd.DataFrame,
     today: dt.date,
     ai_commentary: str = "",
+    df_expired: Optional[pd.DataFrame] = None,
 ) -> str:
     """
     모던 카드 레이아웃 이메일 HTML.
@@ -380,6 +434,8 @@ def build_all_alerts_html(
   <div style="background:#fff; padding:20px 20px 4px;
               border:1px solid #e5e7eb; border-top:none; border-radius:0 0 16px 16px;">
 
+    {build_expired_section_html(df_expired)}
+
     <p style="margin:0 0 16px 0; font-size:14px; color:#374151; line-height:1.6;">
       아래 신분증의 만료일이 임박하였습니다.<br>
       확인 후 <strong style="color:#b42318;">갱신(RENEW)</strong> 절차를 진행해 주세요.
@@ -405,7 +461,7 @@ def build_all_alerts_html(
     return html
 
 
-def build_no_alert_html(df_ids: pd.DataFrame, today: dt.date) -> str:
+def build_no_alert_html(df_ids: pd.DataFrame, today: dt.date, df_expired: Optional[pd.DataFrame] = None) -> str:
     """알림 대상이 없을 때 보내는 간단한 메일: '없음' + 가장 가까운 만료 신분증 몇 개."""
     today_str = today.strftime("%Y년 %m월 %d일")
     df = df_ids.copy()
@@ -439,9 +495,10 @@ def build_no_alert_html(df_ids: pd.DataFrame, today: dt.date) -> str:
     return (
         "<html><head><meta charset='utf-8'></head>"
         "<body style='font-family:-apple-system,Segoe UI,Arial,sans-serif;max-width:640px;margin:0 auto;padding:12px;color:#222;'>"
-        "<h1 style='font-size:18px;margin:0 0 4px;'>🪪 신분증 만료 알림 없음</h1>"
-        f"<div style='font-size:12px;color:#757575;'>기준일 · {today_str}</div>"
-        "<p style='font-size:14px;'>지금 알림 구간에 들어온 신분증이 없습니다. 이 메일은 정기 확인(매월 1일·15일) 결과입니다.</p>"
+        f"<h1 style='font-size:18px;margin:0 0 4px;'>{'🪪 신분증 만료 알림 없음' if (df_expired is None or df_expired.empty) else '🪪 만료된 신분증이 있습니다'}</h1>"
+        f"<div style='font-size:12px;color:#757575;margin-bottom:10px;'>기준일 · {today_str}</div>"
+        f"{build_expired_section_html(df_expired)}"
+        "<p style='font-size:14px;'>지금 알림 구간에 들어온 신분증은 없습니다. 이 메일은 정기 확인(매월 1일·15일) 결과입니다.</p>"
         f"{table}</body></html>"
     )
 
@@ -516,19 +573,24 @@ def main() -> None:
         worksheet_name=str(cfg["worksheet_name"]),
         client=client,
     )
-    df_alerts = find_ids_to_alert(df_ids, today)
+    df_alerts  = find_ids_to_alert(df_ids, today)
+    df_expired = find_expired(df_ids, today)
 
-    print(f"TODAY: {today} | TOTAL: {len(df_ids)} | ALERTS: {len(df_alerts)}")
+    print(f"TODAY: {today} | TOTAL: {len(df_ids)} | ALERTS: {len(df_alerts)} | EXPIRED: {len(df_expired)}")
 
     if df_alerts.empty:
         print("NO ALERTS TODAY")
-        # 알림이 없어도 "없음" 메일을 보낸다 (끄려면 IDENT_SEND_EMPTY_NOTICE=0). LastAlertDate는 건드리지 않는다.
-        if os.getenv("IDENT_SEND_EMPTY_NOTICE", "1") == "1":
+        # 알림이 없어도 "없음" 메일을 보낸다 (끄려면 IDENT_SEND_EMPTY_NOTICE=0). 이미 만료된 신분증이 있으면 이 설정과 상관없이 보낸다.
+        # LastAlertDate는 건드리지 않는다.
+        if os.getenv("IDENT_SEND_EMPTY_NOTICE", "1") == "1" or not df_expired.empty:
             recipients = parse_emails(str(cfg["alert_recipients"]))
             if not recipients:
                 raise RuntimeError("IDENT_ALERT_RECIPIENTS (or EMAIL_RECEIVER) is empty or invalid.")
-            subject   = f"🪪 신분증 만료 알림 없음 — {today.strftime('%Y-%m-%d')}"
-            html_body = build_no_alert_html(df_ids, today)
+            if df_expired.empty:
+                subject = f"🪪 신분증 만료 알림 없음 — {today.strftime('%Y-%m-%d')}"
+            else:
+                subject = f"🪪 만료된 신분증 {len(df_expired)}건 — {today.strftime('%Y-%m-%d')}"
+            html_body = build_no_alert_html(df_ids, today, df_expired)
             failures: List[str] = []
             for to_email in recipients:
                 try:
@@ -549,7 +611,9 @@ def main() -> None:
 
     # ── 이메일 빌드 & 발송 ─────────────────────────────────────
     subject    = f"🪪 신분증 만료 임박 알림 — {today.strftime('%Y-%m-%d')} ({len(df_alerts)}건)"
-    html_body  = build_all_alerts_html(df_alerts, today, ai_commentary=ai_commentary)
+    if not df_expired.empty:
+        subject += f" · 이미 만료 {len(df_expired)}건"
+    html_body  = build_all_alerts_html(df_alerts, today, ai_commentary=ai_commentary, df_expired=df_expired)
     recipients = parse_emails(str(cfg["alert_recipients"]))
 
     if not recipients:
