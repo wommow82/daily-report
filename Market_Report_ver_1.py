@@ -970,8 +970,8 @@ def build_market_report(stocks, fetch_fn=None, events_fn=None, today=None, ai_ht
 def wrap_email(body_html, today=None):
     today = today or date.today()
     return ("<html><head><meta charset='utf-8'></head><body style='font-family:-apple-system,Segoe UI,Arial,sans-serif;max-width:720px;margin:0 auto;padding:12px;color:#222;'>"
-            f"<h1 style='font-size:20px;margin:0 0 4px;'>🌅 시장·종목 리포트</h1>"
-            f"<div style='font-size:12px;color:{MUTED};'>{today:%Y-%m-%d (%a)} · 포트폴리오 리포트와는 별도 메일입니다</div>"
+            f"<h1 style='font-size:20px;margin:0 0 4px;'>🌅 시장·종목·배당 리포트</h1>"
+            f"<div style='font-size:12px;color:{MUTED};'>{today:%Y-%m-%d (%a)} · 배당 현황은 하루 한 번 이 메일에서 봅니다 (포트폴리오 리포트는 별도 메일)</div>"
             f"{body_html}</body></html>")
 '''
 _register_embedded('market_report', EMBEDDED_MARKET_REPORT)
@@ -982,7 +982,8 @@ _register_embedded('market_report', EMBEDDED_MARKET_REPORT)
 Market_Report ver 1 - B 리포트(시장·종목)
   - 포트폴리오 리포트(Portfolio_Report_ver_4_1.py)와 별도 메일/별도 워크플로로 돌아간다.
   - 같은 저장소에 Portfolio_Report_ver_4_1.py가 있어야 한다(시트 읽기·메일 보내기를 그대로 가져다 쓴다).
-  - 내용: 오늘 핵심 → 시황 → 시장 뉴스 → 내 개별주 표(ETF 제외) → 큰 변동 종목 뉴스 → 실적 표 → 14일 일정 → AI 브리핑.
+  - 내용: 오늘 핵심 → 시황 → 시장 뉴스 → 내 개별주 표(ETF 제외) → 큰 변동 종목 뉴스 → 실적 표 → 14일 일정 → AI 브리핑 → 배당 카드 3개(목표 트래커·받은 배당·20년 시뮬레이터).
+  - ENABLE_DIVIDEND_SECTIONS=0 이면 배당 카드를 뺀다.
   - ENABLE_AI_BRIEFING=0 이면 세계 경제 AI 브리핑을, ENABLE_MARKET_NEWS=0 이면 뉴스 섹션 전체를 끈다.
   - ANTHROPIC_API_KEY가 없으면 시장 뉴스는 AI 선별 없이 최신 헤드라인만 보여준다.
   - Settings 탭 MarketExclude(쉼표 구분)에 적은 티커는 개별주 목록에서 뺀다. ETF는 자동 제외(yfinance quoteType, 못 알아내면 개별주로 취급).
@@ -1053,13 +1054,20 @@ def main():
         except Exception as e:
             market_news_html = f"<p style='color:#757575;'>시장 뉴스를 만들지 못했습니다: {e}</p>"
     body, problems = build_market_report(stocks, ai_html=ai_html, mover_news_fn=mover_fn, market_news_html=market_news_html)
+    # 배당 카드(목표 트래커·받은 배당·20년 시뮬레이터): 포트폴리오 리포트에서 옮겨 왔다. 실패해도 시장·종목 부분은 그대로 보낸다.
+    if os.environ.get("ENABLE_DIVIDEND_SECTIONS", "1") == "1":
+        try:
+            body += "<div class='divsec'>" + A.build_dividend_sections() + "</div>"
+        except Exception as e:
+            body += f"<p style='color:#757575;'>배당 섹션을 만들지 못했습니다: {e}</p>"
     html_doc = wrap_email(body)
+    html_doc = html_doc.replace("<head><meta charset='utf-8'></head>", "<head><meta charset='utf-8'>" + A.DIVIDEND_EMAIL_CSS + "</head>", 1)
 
     outname = f"market_report_{datetime.now().strftime('%Y%m%d')}.html"
     with open(outname, "w", encoding="utf-8") as f:
         f.write(html_doc)
     print(f"Report saved: {outname}")
-    A.send_email_html(f"🌅 시장·종목 리포트 - {datetime.now().strftime('%Y-%m-%d')}", html_doc)
+    A.send_email_html(f"🌅 시장·종목·배당 리포트 - {datetime.now().strftime('%Y-%m-%d')}", html_doc)
 
 
 if __name__ == "__main__":
