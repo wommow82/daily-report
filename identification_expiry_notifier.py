@@ -405,6 +405,47 @@ def build_all_alerts_html(
     return html
 
 
+def build_no_alert_html(df_ids: pd.DataFrame, today: dt.date) -> str:
+    """알림 대상이 없을 때 보내는 간단한 메일: '없음' + 가장 가까운 만료 신분증 몇 개."""
+    today_str = today.strftime("%Y년 %m월 %d일")
+    df = df_ids.copy()
+    df = df[df["Active"] & df["ExpiryDate"].notna()].copy()
+    rows_html = ""
+    if not df.empty:
+        df["DaysToExpiry"] = (df["ExpiryDate"] - today).apply(lambda x: x.days)
+        df = df[df["DaysToExpiry"] >= 0].sort_values(["DaysToExpiry", "PersonName"]).head(5)
+        for _, r in df.iterrows():
+            rows_html += (
+                "<tr>"
+                f"<td style='padding:6px 8px;border:1px solid #e0e0e0;'>{_esc(r.get('PersonName'))}</td>"
+                f"<td style='padding:6px 8px;border:1px solid #e0e0e0;'>{_esc(r.get('IDType'))}</td>"
+                f"<td style='padding:6px 8px;border:1px solid #e0e0e0;'>{_esc(r.get('ExpiryDate'))}</td>"
+                f"<td style='padding:6px 8px;border:1px solid #e0e0e0;text-align:right;'>{int(r['DaysToExpiry'])}일</td>"
+                f"<td style='padding:6px 8px;border:1px solid #e0e0e0;text-align:right;'>{int(r.get('AlertDaysBefore', 0))}일 전부터</td>"
+                "</tr>"
+            )
+    table = (
+        "<p style='margin:12px 0 4px;font-size:13px;'>가장 가까운 만료 (최대 5개)</p>"
+        "<table style='border-collapse:collapse;font-size:12px;width:100%;'>"
+        "<tr style='background:#f5f7ff;'><th style='padding:6px 8px;border:1px solid #e0e0e0;'>이름</th>"
+        "<th style='padding:6px 8px;border:1px solid #e0e0e0;'>종류</th>"
+        "<th style='padding:6px 8px;border:1px solid #e0e0e0;'>만료일</th>"
+        "<th style='padding:6px 8px;border:1px solid #e0e0e0;'>남은 기간</th>"
+        "<th style='padding:6px 8px;border:1px solid #e0e0e0;'>알림 시작</th></tr>"
+        f"{rows_html}</table>"
+        if rows_html else
+        "<p style='font-size:12px;color:#757575;'>활성 상태이면서 아직 만료되지 않은 신분증 기록이 없습니다.</p>"
+    )
+    return (
+        "<html><head><meta charset='utf-8'></head>"
+        "<body style='font-family:-apple-system,Segoe UI,Arial,sans-serif;max-width:640px;margin:0 auto;padding:12px;color:#222;'>"
+        "<h1 style='font-size:18px;margin:0 0 4px;'>🪪 신분증 만료 알림 없음</h1>"
+        f"<div style='font-size:12px;color:#757575;'>기준일 · {today_str}</div>"
+        "<p style='font-size:14px;'>지금 알림 구간에 들어온 신분증이 없습니다. 이 메일은 정기 확인(매월 1일·15일) 결과입니다.</p>"
+        f"{table}</body></html>"
+    )
+
+
 # ======================
 # 7) Email Sender
 # ======================
@@ -480,7 +521,24 @@ def main() -> None:
     print(f"TODAY: {today} | TOTAL: {len(df_ids)} | ALERTS: {len(df_alerts)}")
 
     if df_alerts.empty:
-        print("NO ALERTS TODAY — exiting")
+        print("NO ALERTS TODAY")
+        # 알림이 없어도 "없음" 메일을 보낸다 (끄려면 IDENT_SEND_EMPTY_NOTICE=0). LastAlertDate는 건드리지 않는다.
+        if os.getenv("IDENT_SEND_EMPTY_NOTICE", "1") == "1":
+            recipients = parse_emails(str(cfg["alert_recipients"]))
+            if not recipients:
+                raise RuntimeError("IDENT_ALERT_RECIPIENTS (or EMAIL_RECEIVER) is empty or invalid.")
+            subject   = f"🪪 신분증 만료 알림 없음 — {today.strftime('%Y-%m-%d')}"
+            html_body = build_no_alert_html(df_ids, today)
+            failures: List[str] = []
+            for to_email in recipients:
+                try:
+                    send_html_email(smtp_conf, to_email, subject, html_body)
+                    print(f"[SENT-EMPTY] → {to_email}")
+                except Exception as e:
+                    failures.append(f"Failed → {to_email}: {e}")
+                    print("[ERROR]", failures[-1])
+            if failures:
+                raise RuntimeError("Email send failures:\n" + "\n".join(failures))
         return
 
     # ── Claude Haiku AI 코멘트 생성 ────────────────────────────
