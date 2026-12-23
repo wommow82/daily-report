@@ -5850,6 +5850,58 @@ def build_combined_milestone_html(df_enriched):
     )
     return html
 
+def dividend_sections_hidden():
+    """True면 포트폴리오 리포트에서 배당 카드 3개(트래커·받은 배당·20년 시뮬레이터)를 만들지도 보여주지도 않는다.
+    기본 True. HIDE_DIVIDEND_SECTIONS=0 이면 예전처럼 보여준다. 배당 카드는 Market_Report_ver_1.py가 만든다."""
+    return os.environ.get("HIDE_DIVIDEND_SECTIONS", "1") != "0"
+
+
+def dividend_cards_html(milestone_html, dividends_html, simulation_html):
+    """배당 카드 3개의 HTML. 포트폴리오 리포트와 시장·종목·배당 리포트가 같은 모양을 쓴다."""
+    return f"""
+          <div class="card" style="border:2px solid #1976d2;">
+            <div class="card-header">
+              <h2>🎯 배당 인컴 목표 달성 트래커 (SCHD + JEPQ 합산)</h2>
+              <span class="tag tag-new">Ver 3.0 신규</span>
+            </div>
+            {milestone_html}
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>💵 받은 배당 (Dividends 탭)</h2>
+              <span class="tag tag-new">Ver 4.2 신규</span>
+            </div>
+            {dividends_html}
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>🧮 20년 배당 시뮬레이터 (Simulation 탭 Run=Y 시나리오)</h2>
+              <span class="tag tag-new">Ver 4.0 신규</span>
+            </div>
+            {simulation_html}
+          </div>
+"""
+
+
+# 시장·종목·배당 리포트 메일에 쓰는 CSS (배당 카드 안의 표·글씨용). .divsec 안에서만 적용돼 다른 부분을 건드리지 않는다.
+DIVIDEND_EMAIL_CSS = """<style>
+.divsec h2 { margin:0 0 10px; color:#1a237e; font-size:15px; border-left:4px solid #1976d2; padding-left:10px; }
+.divsec h3 { margin:14px 0 6px; color:#34495e; font-size:13px; }
+.divsec table { border-collapse:collapse; width:100%; margin:8px 0; font-size:12px; }
+.divsec th, .divsec td { border:1px solid #e0e0e0; padding:6px 8px; text-align:center; }
+.divsec th { background:#f5f7ff; font-weight:600; color:#333; }
+.divsec tr:nth-child(even) td { background:#fafafa; }
+.divsec .muted { color:#888; font-size:11px; line-height:1.6; }
+.divsec .card { background:white; border:1px solid #e0e0e0; border-radius:10px; padding:14px 16px; margin:12px 0; }
+.divsec .card-header { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+.divsec .tag { display:inline-block; font-size:10px; font-weight:700; padding:2px 8px; border-radius:12px; }
+.divsec .tag-new { background:#e3f2fd; color:#1565c0; }
+.divsec .divider { border:none; border-top:1px solid #eee; margin:10px 0; }
+</style>"""
+
+
 def build_html_report(df_enriched, account_summary, extras=None):
     extras = extras or {}
     base_ccy = account_summary["meta"]["base_currency"]
@@ -6097,6 +6149,11 @@ def build_html_report(df_enriched, account_summary, extras=None):
     tech_card = (f"""<div class="card"><div class="card-header"><h2>📈 차트 기술지표 (성장/모멘텀 종목)</h2><span class="tag">이동평균·RSI</span></div>{tech_html}</div>"""
                  if extras.get("tech_html") else "")
 
+    # 배당 카드 3개: 시장·종목·배당 리포트(Market_Report_ver_1.py)로 옮겼다. 기본은 숨김.
+    # 예전처럼 이 메일에도 넣으려면 워크플로 env에 HIDE_DIVIDEND_SECTIONS: '0' (이때 main()도 배당 계산을 한다)
+    dividend_cards = "" if dividend_sections_hidden() else dividend_cards_html(
+        combined_milestone_html, dividends_html, simulation_html)
+
     # ---------- 7) HTML 템플릿 (Ver 3.0 개선) ----------
     style = """
     <style>
@@ -6166,32 +6223,7 @@ def build_html_report(df_enriched, account_summary, extras=None):
 
           {tech_card}
 
-          <!-- ⑤ 배당 인컴 목표 (합산 마일스톤) - 메인 섹션 -->
-          <div class="card" style="border:2px solid #1976d2;">
-            <div class="card-header">
-              <h2>🎯 배당 인컴 목표 달성 트래커 (SCHD + JEPQ 합산)</h2>
-              <span class="tag tag-new">Ver 3.0 신규</span>
-            </div>
-            {combined_milestone_html}
-          </div>
-
-          <!-- ⑤-b 받은 배당 (Dividends 탭) -->
-          <div class="card">
-            <div class="card-header">
-              <h2>💵 받은 배당 (Dividends 탭)</h2>
-              <span class="tag tag-new">Ver 4.2 신규</span>
-            </div>
-            {dividends_html}
-          </div>
-
-          <!-- ⑧ 20년 배당 시뮬레이터 (보유 + 가정 매수) -->
-          <div class="card">
-            <div class="card-header">
-              <h2>🧮 20년 배당 시뮬레이터 (Simulation 탭 Run=Y 시나리오)</h2>
-              <span class="tag tag-new">Ver 4.0 신규</span>
-            </div>
-            {simulation_html}
-          </div>
+          {dividend_cards}
 
           <!-- ⑨ 거래 장부 반영 내역 -->
           <div class="card">
@@ -6242,6 +6274,109 @@ def send_email_html(subject, html_body):
 # =========================
 # main
 # =========================
+
+def _build_dividend_extras(open_sheet, df_enriched, usd_cad, inc_cfg, div_good, div_warn, div_future, share_events):
+    """20년 시뮬레이터 + 받은 배당 HTML을 만든다. (시뮬레이터를 먼저 돌려 배당 성장률을 받은 배당 추정에도 같이 쓴다)
+    반환: (simulation_html, sim_facts, dividends_html, div_facts). 각각 실패해도 안내 문구로 대체하고 계속한다."""
+    try:
+        simulation_html, sim_facts = build_combined_simulation(open_sheet, df_enriched, usd_cad,
+                                                               income_tickers=inc_cfg.get("income_tickers"))
+    except Exception as e:
+        simulation_html, sim_facts = f"<p class='muted'>시뮬레이터 실패: {_html_escape(e)}</p>", []
+
+    div_facts = []
+    try:
+        try:
+            _cfg_sim = read_sim_settings(open_sheet())
+            _target = _cfg_sim["target_monthly_cad"]
+            _div_monthly = _cfg_sim["div_chart_monthly_cad"]
+        except Exception:
+            _target, _div_monthly = 2000.0, 200.0
+        _today_n = pd.Timestamp.now().normalize()
+        # 미래 추정: 20년 시뮬레이터와 같은 계산(월 추가 매수 + 배당 재투자 + 증가율). 계산 못 하면 증가율만 적용한 방식으로 대체
+        _proj = (_combined_sim.project_calendar(inc_cfg["income_tickers"], _div_monthly, _today_n)
+                 if os.environ.get("DIV_GROWTH_IN_ESTIMATE", "1") == "1" else {})
+        dividends_html, div_facts = build_dividend_report(
+            div_good, div_warn, div_future, usd_cad, _target, pd.Timestamp.now().normalize(),
+            held={str(r["Ticker"]) for _, r in df_enriched.iterrows()
+                  if (pd.to_numeric(r.get("Shares"), errors="coerce") or 0) > 0},
+            share_events=share_events,
+            income_tickers=inc_cfg["income_tickers"],
+            growth=(dict(_combined_sim.LAST_DIV_GROWTH) if os.environ.get("DIV_GROWTH_IN_ESTIMATE", "1") == "1" else None),
+            proj=_proj or None, monthly_cad=_div_monthly,
+            shares_now={str(r["Ticker"]).upper(): float(pd.to_numeric(r.get("Shares"), errors="coerce") or 0)
+                        for _, r in df_enriched.iterrows() if str(r.get("Type", "TFSA")).upper() == "TFSA"})
+    except Exception as e:
+        dividends_html = f"<p class='muted'>배당 기록 요약 실패: {_html_escape(e)}</p>"
+    return simulation_html, sim_facts, dividends_html, div_facts
+
+
+def build_dividend_sections():
+    """시장·종목·배당 리포트(Market_Report_ver_1.py)용: 배당 카드 3개를 한 덩어리 HTML로 돌려준다.
+    main()과 같은 순서(Holdings -> Trades -> 받은 배당 -> Shares -> 가격 반영 -> 시뮬레이터 -> 받은 배당 요약)로 읽고 계산한다.
+    시트는 읽기만 한다. 한 단계가 실패하면 그 카드에 안내 문구가 들어가고 나머지는 계속 만든다."""
+    (df_hold, tfsa_cash_usd, resp_cash_cad, base_currency, tfsa_netdep_cad, resp_netdep_cad) = load_portfolio_from_gsheet()
+    _cache = {}
+
+    def _open_sheet():
+        if "sh" not in _cache:
+            _cache["sh"] = open_gsheet(os.environ.get("GSHEET_ID"))
+        return _cache["sh"]
+
+    trade_rows = []
+    inc_cfg = {"income_tickers": ["SCHD"], "asof": None}
+    try:
+        inc_cfg = read_income_settings(_open_sheet())
+    except Exception as e:
+        print(f"⚠️ Settings(IncomeTickers/HoldingsAsOf) 읽기 실패(기본값 사용): {e}")
+    try:
+        trade_rows, trade_warn = load_trades(_open_sheet)
+        df_hold, ledger_info = apply_trades(df_hold, trade_rows, usd_cad=get_usd_cad_rate(), asof=inc_cfg["asof"])
+        tfsa_netdep_cad += ledger_info["netdep_delta"]["TFSA"]
+        resp_netdep_cad += ledger_info["netdep_delta"]["RESP"]
+        tfsa_cash_usd += ledger_info["cash_delta"]["TFSA"]
+        resp_cash_cad += ledger_info["cash_delta"]["RESP"]
+    except Exception as e:
+        print(f"⚠️ Trades 반영 실패(기준 Holdings로 계속): {e}")
+
+    div_good, div_warn, div_future = [], [], 0
+    try:
+        _today = pd.Timestamp.now().normalize()
+        div_good, w1, div_future = dividends_from_trades(trade_rows, _today)
+        w0, w2 = [], []
+        if not div_good:
+            div_rows, w0 = load_dividends(_open_sheet)
+            div_good, w1, div_future = parse_all(div_rows, _today)
+            _dcash, w2 = cash_deltas(div_good, get_usd_cad_rate())
+            tfsa_cash_usd += _dcash["TFSA"]
+            resp_cash_cad += _dcash["RESP"]
+        div_warn = w0 + w1 + w2
+    except Exception as e:
+        print(f"⚠️ Dividends 처리 실패(배당 기록 없이 계속): {e}")
+        div_warn = [f"Dividends 처리 중 오류: {e}"]
+
+    share_events = []
+    try:
+        _sr, _sw = load_share_events(_open_sheet)
+        share_events, _sw2 = parse_events(_sr, pd.Timestamp.now().normalize())
+        share_events = merge_events(share_events, events_from_trades(trade_rows, pd.Timestamp.now().normalize()))
+        div_warn = div_warn + _sw + _sw2
+    except Exception as e:
+        print(f"⚠️ Shares 처리 실패(주수 컬럼 없이 계속): {e}")
+
+    df_enriched, acc_summary = enrich_holdings_with_prices(
+        df_hold, base_currency=base_currency, tfsa_cash_usd=tfsa_cash_usd, resp_cash_cad=resp_cash_cad,
+        tfsa_netdep_cad=tfsa_netdep_cad, resp_netdep_cad=resp_netdep_cad)
+    usd_cad = get_usd_cad_rate()
+
+    try:
+        milestone_html = build_combined_milestone_html(df_enriched)
+    except Exception as e:
+        milestone_html = f"<p class='muted'>배당 목표 트래커 실패: {_html_escape(e)}</p>"
+    simulation_html, _sf, dividends_html, _df = _build_dividend_extras(
+        _open_sheet, df_enriched, usd_cad, inc_cfg, div_good, div_warn, div_future, share_events)
+    return dividend_cards_html(milestone_html, dividends_html, simulation_html)
+
 
 def main():
     (
@@ -6327,36 +6462,14 @@ def main():
         extras["pnl_html"], pnl_facts = f"<p class='muted'>손익 요약 실패: {_html_escape(e)}</p>", []
 
     # 시뮬레이터를 먼저 돌려, 거기서 쓴 배당 성장률을 '받은 배당' 추정에도 같은 값으로 쓴다
-    try:
-        extras["simulation_html"], sim_facts = build_combined_simulation(_open_sheet, df_enriched, usd_cad,
-                                                                          income_tickers=inc_cfg.get("income_tickers"))
-    except Exception as e:
-        extras["simulation_html"], sim_facts = f"<p class='muted'>시뮬레이터 실패: {_html_escape(e)}</p>", []
-
-    try:
-        try:
-            _cfg_sim = read_sim_settings(_open_sheet())
-            _target = _cfg_sim["target_monthly_cad"]
-            _div_monthly = _cfg_sim["div_chart_monthly_cad"]
-        except Exception:
-            _target, _div_monthly = 2000.0, 200.0
-        _today_n = pd.Timestamp.now().normalize()
-        # 미래 추정: 20년 시뮬레이터와 같은 계산(월 추가 매수 + 배당 재투자 + 증가율). 계산 못 하면 증가율만 적용한 방식으로 대체
-        _proj = (_combined_sim.project_calendar(inc_cfg["income_tickers"], _div_monthly, _today_n)
-                 if os.environ.get("DIV_GROWTH_IN_ESTIMATE", "1") == "1" else {})
-        extras["dividends_html"], div_facts = build_dividend_report(
-            div_good, div_warn, div_future, usd_cad, _target, pd.Timestamp.now().normalize(),
-            held={str(r["Ticker"]) for _, r in df_enriched.iterrows()
-                  if (pd.to_numeric(r.get("Shares"), errors="coerce") or 0) > 0},
-            share_events=share_events,
-            income_tickers=inc_cfg["income_tickers"],
-            growth=(dict(_combined_sim.LAST_DIV_GROWTH) if os.environ.get("DIV_GROWTH_IN_ESTIMATE", "1") == "1" else None),
-            proj=_proj or None, monthly_cad=_div_monthly,
-            shares_now={str(r["Ticker"]).upper(): float(pd.to_numeric(r.get("Shares"), errors="coerce") or 0)
-                        for _, r in df_enriched.iterrows() if str(r.get("Type", "TFSA")).upper() == "TFSA"})
+    # 배당 카드는 시장·종목·배당 리포트(Market_Report_ver_1.py)로 옮겼다. 숨김이 기본이면 계산도 건너뛴다(AI 브리핑을 켠 경우만 사실 목록 때문에 계산).
+    if dividend_sections_hidden() and os.environ.get("ENABLE_AI_BRIEFING", "0") != "1":
+        extras["simulation_html"], sim_facts = "", []
+        extras["dividends_html"] = ""
+    else:
+        extras["simulation_html"], sim_facts, extras["dividends_html"], div_facts = _build_dividend_extras(
+            _open_sheet, df_enriched, usd_cad, inc_cfg, div_good, div_warn, div_future, share_events)
         pnl_facts = list(pnl_facts) + div_facts
-    except Exception as e:
-        extras["dividends_html"] = f"<p class='muted'>배당 기록 요약 실패: {_html_escape(e)}</p>"
 
     # History: 오늘 스냅샷 1줄 기록(History 탭만 씀) + 추이/수익률 계산
     try:
